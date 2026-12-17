@@ -449,8 +449,15 @@ async function fetchAllIndicators() {
     if (snapRes.status === 'fulfilled' && snapRes.value) {
       try {
         const sJson = JSON.parse(snapRes.value);
-        if (sJson.fx && sJson.fx.rate) {
-          currentFxRate = parseFloat(sJson.fx.rate);
+        if (sJson.fx) {
+          // Use official Naver USD/KRW rate to match hlkr's perpKrw calculation (avoids Upbit USDC kimchi premium distortion)
+          const naverFx = parseFloat(sJson.fx.naverUsdKrw);
+          const fallbackFx = parseFloat(sJson.fx.rate);
+          if (!isNaN(naverFx) && naverFx > 0) {
+            currentFxRate = naverFx;
+          } else if (!isNaN(fallbackFx) && fallbackFx > 0) {
+            currentFxRate = fallbackFx;
+          }
         }
         const assets = sJson.assets || sJson.items || [];
         if (Array.isArray(assets)) {
@@ -476,7 +483,7 @@ async function fetchAllIndicators() {
               snapMap[sym] = {
                 price: px,
                 changePct: chg !== null && !isNaN(chg) ? chg : null,
-                refPriceKrw: it.refPriceKrw
+                refPriceKrw: (krxClose && krxClose > 0) ? krxClose : it.refPriceKrw
               };
             }
           });

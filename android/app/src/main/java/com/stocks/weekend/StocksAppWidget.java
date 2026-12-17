@@ -533,7 +533,11 @@ public class StocksAppWidget extends AppWidgetProvider {
                             JSONObject snapObj = new JSONObject(snapJson);
                             JSONObject fxObj = snapObj.optJSONObject("fx");
                             if (fxObj != null) {
-                                double r = fxObj.optDouble("rate", Double.NaN);
+                                // Use official Naver USD/KRW rate to match hlkr's perpKrw calculation (avoids Upbit USDC kimchi premium distortion)
+                                double r = fxObj.optDouble("naverUsdKrw", Double.NaN);
+                                if (Double.isNaN(r) || r <= 0) {
+                                    r = fxObj.optDouble("rate", Double.NaN);
+                                }
                                 if (!Double.isNaN(r) && r > 0) {
                                     fxRateHolder[0] = r;
                                     editor.putFloat(PREF_CACHE_PREFIX + "fx_rate", (float) r);
@@ -572,7 +576,8 @@ public class StocksAppWidget extends AppWidgetProvider {
                                         else if ("TSLA".equals(sym)) saveStock(editor, prefs, "tsla", val, nowTs);
                                     }
                                     if ("SAMSUNGEM".equals(sym)) {
-                                        double ref = it.optDouble("refPriceKrw", Double.NaN);
+                                        // Use naver.krxClose first (same as SKHX/SMSN) to avoid NXT aftermarket distortion, fallback to refPriceKrw
+                                        double ref = (!Double.isNaN(krxClose) && krxClose > 0) ? krxClose : it.optDouble("refPriceKrw", Double.NaN);
                                         if (!Double.isNaN(ref) && ref > 0) {
                                             semRefKrwHolder[0] = ref;
                                             editor.putFloat(PREF_CACHE_PREFIX + "sem_ref_price", (float) ref);
