@@ -156,7 +156,23 @@ function parseIgHtml(html) {
   }
 }
 
-// Universal Indicator Fetcher matching HLKR exactly
+function isKrRegularSession() {
+  const kst = new Date(Date.now() + 9 * 3600 * 1000);
+  const day = kst.getUTCDay();
+  if (day === 0 || day === 6) return false;
+  const totalMin = kst.getUTCHours() * 60 + kst.getUTCMinutes();
+  return totalMin >= 9 * 60 && totalMin < 15 * 60 + 30;
+}
+
+function isKrActiveFuturesSession() {
+  const kst = new Date(Date.now() + 9 * 3600 * 1000);
+  const totalMin = kst.getUTCHours() * 60 + kst.getUTCMinutes();
+  return (totalMin >= 8 * 60 + 45 && totalMin < 15 * 60 + 45)
+    || totalMin >= 18 * 60
+    || totalMin < 6 * 60;
+}
+
+// Universal Indicator Fetcher matching HLKR & Yasun.gg Best-of-Breed
 async function fetchAllIndicators() {
   // If app is in background, completely skip network fetching to save 100% battery
   if (!isAppInForeground || (typeof document !== 'undefined' && document.hidden)) {
@@ -181,31 +197,55 @@ async function fetchAllIndicators() {
   try {
     const ts = Date.now();
     const weekendMode = isWeekendSession();
+    const krRegularNow = !weekendMode && isKrRegularSession();
 
-    // Common APIs for Individual Stocks (5~12)
+    // Common APIs for Individual Stocks & Anchor/LS Backup (5~12 + Indices Backup)
     const stockPromises = [
       httpGet(`https://hlkr.co.kr/api/snapshot?_t=${ts}`),
+      httpGet(`https://fapi.binance.com/fapi/v1/ticker/price?_t=${ts}`),
+      httpGet(`https://yasun.gg/api/kr-anchor?_t=${ts}`),
+      httpGet(`https://yasun.gg/api/prices?_t=${ts}`),
       httpGet(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=SAMSUNGEMUSDT&_t=${ts}`)
     ];
 
+    const naverPromises = krRegularNow
+      ? ['000660', '005930', '009150'].map(c => httpGet(`https://m.stock.naver.com/api/stock/${c}/basic?_t=${ts}`))
+      : [];
+
     let item1, item2, item3, item4;
+    let resolvedSnapRes, resolvedBinanceBatchRes, resolvedAnchorRes, resolvedYasunPricesRes, resolvedBinanceSemText, resolvedNaverResults;
 
     if (weekendMode) {
       // =================== WEEKEND MODE (1~4) ===================
-      const [weekendRes, igTechRes, igOilRes, snapRes, binanceSemText, kFutFbRes, ewyFbRes] = await Promise.allSettled([
+      const [weekendRes, igTechRes, igOilRes, snapRes, binanceBatchRes, anchorRes, yasunPricesRes, binanceSemText, kFutFbRes, ewyFbRes] = await Promise.allSettled([
         httpGet(`https://hlkr.co.kr/api/weekend-session?_t=${ts}`),
         httpGet(`https://www.ig.com/en/indices/markets-indices/weekend-us-tech-100-e1?_t=${ts}`),
         httpGet(`https://www.ig.com/en/indices/markets-indices/weekend-oil---us-crude?_t=${ts}`),
         stockPromises[0],
         stockPromises[1],
+        stockPromises[2],
+        stockPromises[3],
+        stockPromises[4],
         httpGet(`https://hlkr.co.kr/api/kospi-futures?_t=${ts}`),
         httpGet(`https://query1.finance.yahoo.com/v8/finance/chart/EWY?interval=1m&range=1d&_t=${ts}`)
       ]);
+
+      const yasunMap = {};
+      if (yasunPricesRes.status === 'fulfilled' && yasunPricesRes.value) {
+        try {
+          JSON.parse(yasunPricesRes.value).forEach(p => {
+            if (p && p.symbol) yasunMap[p.symbol] = p;
+          });
+        } catch (e) {}
+      }
 
       let weekendKospiPx = 760.66, weekendKospiChg = 1.05;
       let weekendKospiFound = false;
       let weekendKospiSource = "hlkr.co.kr";
       let weekendNasdaqPx = 25291.5, weekendNasdaqChg = 0.52;
+      let weekendNasdaqFound = false;
+      let weekendNasdaqSource = "hlkr.co.kr";
+
       if (weekendRes.status === "fulfilled" && weekendRes.value) {
         try {
           const wJson = JSON.parse(weekendRes.value);
@@ -214,9 +254,10 @@ async function fetchAllIndicators() {
             weekendKospiChg = Number(wJson.kospi.changePct.toFixed(2));
             weekendKospiFound = true;
           }
-          if (wJson.nasdaq) {
-            weekendNasdaqPx = wJson.nasdaq.close || weekendNasdaqPx;
-            weekendNasdaqChg = wJson.nasdaq.changePct !== undefined ? wJson.nasdaq.changePct : weekendNasdaqChg;
+          if (wJson.nasdaq && wJson.nasdaq.changePct !== null && wJson.nasdaq.changePct !== undefined) {
+            weekendNasdaqPx = wJson.nasdaq.close || wJson.nasdaq.price || weekendNasdaqPx;
+            weekendNasdaqChg = Number(wJson.nasdaq.changePct.toFixed(2));
+            weekendNasdaqFound = true;
           }
         } catch (e) {}
       }
@@ -244,31 +285,63 @@ async function fetchAllIndicators() {
         }
       }
 
+      if (!weekendKospiFound && yasunMap['^KS200'] && yasunMap['^KS200'].price) {
+        weekendKospiPx = yasunMap['^KS200'].price;
+        weekendKospiChg = Number(Number(yasunMap['^KS200'].changePercent).toFixed(2));
+        weekendKospiSource = "yasun.gg (^KS200)";
+        weekendKospiFound = true;
+      }
+
       let igTech = { price: 28505.4, changePct: 0.45 };
-      let igOil = { price: 10198.6, changePct: -0.32 };
+      let igTechSource = "ig.com";
+      let igTechFound = false;
       if (igTechRes.status === "fulfilled" && igTechRes.value) {
         const p = parseIgHtml(igTechRes.value);
-        if (p.price) igTech = p;
+        if (p.price) { igTech = p; igTechFound = true; }
       }
+      if (!igTechFound && yasunMap['NAS100USDT'] && yasunMap['NAS100USDT'].price) {
+        igTech = { price: yasunMap['NAS100USDT'].price, changePct: Number(Number(yasunMap['NAS100USDT'].changePercent).toFixed(2)) };
+        igTechSource = "yasun.gg (NAS100USDT)";
+      }
+
+      if (!weekendNasdaqFound) {
+        if (yasunMap['NAS100USDT'] && yasunMap['NAS100USDT'].price) {
+          weekendNasdaqPx = yasunMap['NAS100USDT'].price;
+          weekendNasdaqChg = Number(Number(yasunMap['NAS100USDT'].changePercent).toFixed(2));
+          weekendNasdaqSource = "yasun.gg (NAS100USDT)";
+        } else if (igTechFound) {
+          weekendNasdaqPx = igTech.price;
+          weekendNasdaqChg = igTech.changePct;
+          weekendNasdaqSource = "ig.com";
+        }
+      }
+
+      let igOil = { price: 10198.6, changePct: -0.32 };
+      let igOilSource = "ig.com";
+      let igOilFound = false;
       if (igOilRes.status === "fulfilled" && igOilRes.value) {
         const p = parseIgHtml(igOilRes.value);
-        if (p.price) igOil = p;
+        if (p.price) { igOil = p; igOilFound = true; }
+      }
+      if (!igOilFound && yasunMap['CLUSD'] && yasunMap['CLUSD'].price) {
+        igOil = { price: yasunMap['CLUSD'].price, changePct: Number(Number(yasunMap['CLUSD'].changePercent).toFixed(2)) };
+        igOilSource = "yasun.gg (CLUSD)";
       }
 
       item1 = { id: "kr200", index: 1, name: "코스피", symbol: "KR200", source: weekendKospiSource, hasChart: true, price: weekendKospiPx, changePct: weekendKospiChg, currency: "pt" };
-      item2 = { id: "nasdaq", index: 2, name: "나스닥 100", symbol: "NQ100", source: "hlkr.co.kr", hasChart: false, price: weekendNasdaqPx, changePct: weekendNasdaqChg, currency: "pt" };
-      item3 = { id: "ig_tech100", index: 3, name: "Tech 100", symbol: "TECH100", source: "ig.com", hasChart: false, price: igTech.price, changePct: igTech.changePct, currency: "pt" };
-      item4 = { id: "ig_oil", index: 4, name: "WTI 원유", symbol: "OIL (WTI)", source: "ig.com", hasChart: false, price: igOil.price, changePct: igOil.changePct, currency: "pt" };
+      item2 = { id: "nasdaq", index: 2, name: "나스닥 100", symbol: "NQ100", source: weekendNasdaqSource, hasChart: false, price: weekendNasdaqPx, changePct: weekendNasdaqChg, currency: "pt" };
+      item3 = { id: "ig_tech100", index: 3, name: "Tech 100", symbol: "TECH100", source: igTechSource, hasChart: false, price: igTech.price, changePct: igTech.changePct, currency: "pt" };
+      item4 = { id: "ig_oil", index: 4, name: "WTI 원유", symbol: "OIL (WTI)", source: igOilSource, hasChart: false, price: igOil.price, changePct: igOil.changePct, currency: "pt" };
 
-      var resolvedSnapRes = snapRes;
-      var resolvedBinanceSemText = binanceSemText;
+      resolvedSnapRes = snapRes;
+      resolvedBinanceBatchRes = binanceBatchRes;
+      resolvedAnchorRes = anchorRes;
+      resolvedYasunPricesRes = yasunPricesRes;
+      resolvedBinanceSemText = binanceSemText;
+      resolvedNaverResults = [];
     } else {
       // =================== WEEKDAY MODE (1~4) ===================
-      // 1. 코스피 야간선물: hlkr.co.kr/api/kospi-futures (Fallback: weekend, weekend-session, Yahoo EWY)
-      // 2. 나스닥 100 (24H 선물 NQ=F): Yahoo Finance Chart API (Pre/Regular/Post/Overnight)
-      // 3. S&P 500 (24H 선물 ES=F): Yahoo Finance Chart API (Pre/Regular/Post/Overnight)
-      // 4. WTI 원유 (24H 선물 CL=F): Yahoo Finance Chart API
-      const [kospiFutRes, nqRes, esRes, clRes, marketRes, macroRes, snapRes, binanceSemText, weekendFbRes, ewyFbRes] = await Promise.allSettled([
+      const settled = await Promise.allSettled([
         httpGet(`https://hlkr.co.kr/api/kospi-futures?_t=${ts}`),
         httpGet(`https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?interval=1m&range=1d&_t=${ts}`),
         httpGet(`https://query1.finance.yahoo.com/v8/finance/chart/ES=F?interval=1m&range=1d&_t=${ts}`),
@@ -277,13 +350,30 @@ async function fetchAllIndicators() {
         httpGet(`https://hlkr.co.kr/api/dash-macro?_t=${ts}`),
         stockPromises[0],
         stockPromises[1],
+        stockPromises[2],
+        stockPromises[3],
+        stockPromises[4],
         httpGet(`https://hlkr.co.kr/api/weekend-session?_t=${ts}`),
-        httpGet(`https://query1.finance.yahoo.com/v8/finance/chart/EWY?interval=1m&range=1d&_t=${ts}`)
+        httpGet(`https://query1.finance.yahoo.com/v8/finance/chart/EWY?interval=1m&range=1d&_t=${ts}`),
+        ...naverPromises
       ]);
 
-      // 1. 코스피 (주간선물 / 야간선물 자동전환 및 다중 백업: kospiDay/kospiNgt -> weekend -> weekend-session -> Yahoo EWY)
+      const [kospiFutRes, nqRes, esRes, clRes, marketRes, macroRes, snapRes, binanceBatchRes, anchorRes, yasunPricesRes, binanceSemText, weekendFbRes, ewyFbRes] = settled;
+      resolvedNaverResults = settled.slice(13);
+
+      const yasunMap = {};
+      if (yasunPricesRes.status === 'fulfilled' && yasunPricesRes.value) {
+        try {
+          JSON.parse(yasunPricesRes.value).forEach(p => {
+            if (p && p.symbol) yasunMap[p.symbol] = p;
+          });
+        } catch (e) {}
+      }
+
+      // 1. 코스피 (주간/야간 활성 세션 우선 -> yasun ^KS200 LS피드 -> weekend -> weekend-session -> Yahoo EWY)
       let kospiNgtPx = 760.66, kospiNgtChg = 1.05;
       let kospiSource = "hlkr.co.kr";
+      let kospiActiveFound = false;
       let kospiFound = false;
       if (kospiFutRes.status === "fulfilled" && kospiFutRes.value) {
         try {
@@ -301,11 +391,18 @@ async function fetchAllIndicators() {
             kospiNgtPx = dayObj.price !== null && dayObj.price !== undefined ? dayObj.price : kospiNgtPx;
             kospiNgtChg = Number(dayObj.changePct.toFixed(2));
             kospiSource = "hlkr.co.kr (주간선물)";
+            kospiActiveFound = true;
             kospiFound = true;
           } else if (ngtOn && ngtObj && ngtObj.changePct !== null && ngtObj.changePct !== undefined) {
             kospiNgtPx = ngtObj.price !== null && ngtObj.price !== undefined ? ngtObj.price : kospiNgtPx;
             kospiNgtChg = Number(ngtObj.changePct.toFixed(2));
             kospiSource = "hlkr.co.kr (야간선물)";
+            kospiActiveFound = true;
+            kospiFound = true;
+          } else if (isKrActiveFuturesSession() && yasunMap['^KS200'] && yasunMap['^KS200'].price) {
+            kospiNgtPx = yasunMap['^KS200'].price;
+            kospiNgtChg = Number(Number(yasunMap['^KS200'].changePercent).toFixed(2));
+            kospiSource = "yasun.gg (LS ^KS200)";
             kospiFound = true;
           } else if (isDaytime) {
             if (dayObj && dayObj.changePct !== null && dayObj.changePct !== undefined) {
@@ -342,6 +439,13 @@ async function fetchAllIndicators() {
         } catch (e) {}
       }
 
+      if (!kospiFound && yasunMap['^KS200'] && yasunMap['^KS200'].price && isKrActiveFuturesSession()) {
+        kospiNgtPx = yasunMap['^KS200'].price;
+        kospiNgtChg = Number(Number(yasunMap['^KS200'].changePercent).toFixed(2));
+        kospiSource = "yasun.gg (LS ^KS200)";
+        kospiFound = true;
+      }
+
       if (!kospiFound && weekendFbRes.status === "fulfilled" && weekendFbRes.value) {
         try {
           const wJson = JSON.parse(weekendFbRes.value);
@@ -362,6 +466,13 @@ async function fetchAllIndicators() {
           kospiSource = "Yahoo Finance (EWY)";
           kospiFound = true;
         }
+      }
+
+      if (!kospiFound && yasunMap['^KS200'] && yasunMap['^KS200'].price) {
+        kospiNgtPx = yasunMap['^KS200'].price;
+        kospiNgtChg = Number(Number(yasunMap['^KS200'].changePercent).toFixed(2));
+        kospiSource = "yasun.gg (^KS200)";
+        kospiFound = true;
       }
 
       // 2. 나스닥 100 (24H Live NQ=F)
@@ -397,12 +508,19 @@ async function fetchAllIndicators() {
           ndxPx = mQuotes.nasdaq.price || ndxPx;
           ndxChg = mQuotes.nasdaq.changePct !== undefined ? mQuotes.nasdaq.changePct : ndxChg;
           ndxSource = "hlkr.co.kr/market";
+          ndxSuccess = true;
         }
         if (!spxSuccess && mQuotes.sp500) {
           spxPx = mQuotes.sp500.price || spxPx;
           spxChg = mQuotes.sp500.changePct !== undefined ? mQuotes.sp500.changePct : spxChg;
           spxSource = "hlkr.co.kr/market";
+          spxSuccess = true;
         }
+      }
+      if (!ndxSuccess && yasunMap['NAS100USDT'] && yasunMap['NAS100USDT'].price) {
+        ndxPx = yasunMap['NAS100USDT'].price;
+        ndxChg = Number(Number(yasunMap['NAS100USDT'].changePercent).toFixed(2));
+        ndxSource = "yasun.gg (NAS100USDT)";
       }
 
       // 4. WTI 원유 (24H Live CL=F)
@@ -418,7 +536,7 @@ async function fetchAllIndicators() {
         }
       }
 
-      // Fallback for WTI from hlkr.co.kr/api/dash-macro if Yahoo fails
+      // Fallback for WTI from hlkr.co.kr/api/dash-macro or yasun CLUSD if Yahoo fails
       if (!wtiSuccess && macroRes.status === 'fulfilled' && macroRes.value) {
         try {
           const mJson = JSON.parse(macroRes.value);
@@ -428,8 +546,14 @@ async function fetchAllIndicators() {
             wtiPx = wtiItem.value !== undefined ? wtiItem.value : wtiPx;
             wtiChg = wtiItem.changePct !== undefined ? Number(Number(wtiItem.changePct).toFixed(2)) : wtiChg;
             wtiSource = "hlkr.co.kr";
+            wtiSuccess = true;
           }
         } catch (e) {}
+      }
+      if (!wtiSuccess && yasunMap['CLUSD'] && yasunMap['CLUSD'].price) {
+        wtiPx = yasunMap['CLUSD'].price;
+        wtiChg = Number(Number(yasunMap['CLUSD'].changePercent).toFixed(2));
+        wtiSource = "yasun.gg (CLUSD)";
       }
 
       item1 = { id: "kospi_ngt", index: 1, name: "코스피", symbol: "KMNGT", source: kospiSource, hasChart: true, price: kospiNgtPx, changePct: kospiNgtChg, currency: "pt" };
@@ -437,20 +561,80 @@ async function fetchAllIndicators() {
       item3 = { id: "sp500", index: 3, name: "S&P 500", symbol: "ES=F", source: spxSource, hasChart: false, price: spxPx, changePct: spxChg, currency: "pt" };
       item4 = { id: "wti", index: 4, name: "WTI 원유", symbol: "CL=F", source: wtiSource, hasChart: false, price: wtiPx, changePct: wtiChg, currency: "$" };
 
-      var resolvedSnapRes = snapRes;
-      var resolvedBinanceSemText = binanceSemText;
+      resolvedSnapRes = snapRes;
+      resolvedBinanceBatchRes = binanceBatchRes;
+      resolvedAnchorRes = anchorRes;
+      resolvedYasunPricesRes = yasunPricesRes;
+      resolvedBinanceSemText = binanceSemText;
     }
 
-    let snapRes = resolvedSnapRes;
-    let binanceSemText = resolvedBinanceSemText;
-
-    let snapMap = {};
-    let currentFxRate = 1346.0;
-    if (snapRes.status === 'fulfilled' && snapRes.value) {
+    // Parse Binance Batch Prices
+    const binanceMap = {};
+    if (resolvedBinanceBatchRes && resolvedBinanceBatchRes.status === 'fulfilled' && resolvedBinanceBatchRes.value) {
       try {
-        const sJson = JSON.parse(snapRes.value);
+        const arr = JSON.parse(resolvedBinanceBatchRes.value);
+        if (Array.isArray(arr)) {
+          arr.forEach(o => {
+            const p = parseFloat(o.price);
+            if (o.symbol && !isNaN(p) && p > 0) binanceMap[o.symbol] = p;
+          });
+        }
+      } catch (e) {}
+    }
+    if (!binanceMap['SAMSUNGEMUSDT'] && resolvedBinanceSemText && resolvedBinanceSemText.status === 'fulfilled' && resolvedBinanceSemText.value) {
+      try {
+        const bJson = JSON.parse(resolvedBinanceSemText.value);
+        const p = parseFloat(bJson.lastPrice);
+        if (!isNaN(p) && p > 0) binanceMap['SAMSUNGEMUSDT'] = p;
+      } catch (e) {}
+    }
+
+    // Parse yasun.gg kr-anchor
+    const anchorMap = {};
+    if (resolvedAnchorRes && resolvedAnchorRes.status === 'fulfilled' && resolvedAnchorRes.value) {
+      try {
+        const aObj = JSON.parse(resolvedAnchorRes.value);
+        Object.keys(aObj).forEach(code => {
+          const r = Number(aObj[code] && aObj[code].r);
+          if (!isNaN(r) && r >= 0.95 && r <= 1.05) {
+            anchorMap[code] = r;
+            try { localStorage.setItem('anchor_' + code, String(r)); } catch (e) {}
+          }
+        });
+      } catch (e) {}
+    }
+
+    // Parse Naver KRX Regular Session (if weekday 09:00~15:30)
+    const naverKrMap = {};
+    const krCodes = ['000660', '005930', '009150'];
+    if (resolvedNaverResults && resolvedNaverResults.length === 3) {
+      resolvedNaverResults.forEach((res, idx) => {
+        if (res.status === 'fulfilled' && res.value) {
+          try {
+            const nObj = JSON.parse(res.value);
+            const overOpen = nObj.overMarketPriceInfo && String(nObj.overMarketPriceInfo.overMarketStatus).toUpperCase() === 'OPEN';
+            if (String(nObj.marketStatus).toUpperCase() === 'OPEN' && !overOpen) {
+              const ratio = parseFloat(nObj.fluctuationsRatio);
+              const closePx = parseFloat(String(nObj.closePrice || '').replace(/,/g, ''));
+              if (!isNaN(ratio)) {
+                naverKrMap[krCodes[idx]] = {
+                  changePct: Number(ratio.toFixed(2)),
+                  price: !isNaN(closePx) && closePx > 0 ? closePx : null
+                };
+              }
+            }
+          } catch (e) {}
+        }
+      });
+    }
+
+    // Parse hlkr snapshot
+    let snapMap = {};
+    let currentFxRate = Number(localStorage.getItem('cached_fx_rate')) || 1346.0;
+    if (resolvedSnapRes && resolvedSnapRes.status === 'fulfilled' && resolvedSnapRes.value) {
+      try {
+        const sJson = JSON.parse(resolvedSnapRes.value);
         if (sJson.fx) {
-          // Use official Naver USD/KRW rate to match hlkr's perpKrw calculation (avoids Upbit USDC kimchi premium distortion)
           const naverFx = parseFloat(sJson.fx.naverUsdKrw);
           const fallbackFx = parseFloat(sJson.fx.rate);
           if (!isNaN(naverFx) && naverFx > 0) {
@@ -458,6 +642,7 @@ async function fetchAllIndicators() {
           } else if (!isNaN(fallbackFx) && fallbackFx > 0) {
             currentFxRate = fallbackFx;
           }
+          try { localStorage.setItem('cached_fx_rate', String(currentFxRate)); } catch (e) {}
         }
         const assets = sJson.assets || sJson.items || [];
         if (Array.isArray(assets)) {
@@ -466,24 +651,15 @@ async function fetchAllIndicators() {
             if (sym) {
               const hl = it.hl || {};
               const px = hl.midPx !== undefined ? hl.midPx : (hl.markPx !== undefined ? hl.markPx : it.perpPrice);
-              
-              // Domestic stocks (SKHX, SMSN): Calculate against actual KRX close to avoid NXT aftermarket distortion
-              let chg = null;
               const naver = it.naver || {};
-              const krxClose = naver.krxClose;
-              const perpKrw = it.perpKrw;
-              if ((sym === 'SKHX' || sym === 'SMSN') && krxClose && perpKrw && krxClose > 0) {
-                chg = Number((((perpKrw - krxClose) / krxClose) * 100).toFixed(2));
-              } else if (it.premiumPct !== undefined && it.premiumPct !== null) {
-                chg = Number(Number(it.premiumPct).toFixed(2));
-              } else if (it.change24hPct !== undefined) {
-                chg = Number(Number(it.change24hPct).toFixed(2));
-              }
-
               snapMap[sym] = {
                 price: px,
-                changePct: chg !== null && !isNaN(chg) ? chg : null,
-                refPriceKrw: (krxClose && krxClose > 0) ? krxClose : it.refPriceKrw
+                krxClose: naver.krxClose,
+                nxtPrice: naver.nxtPrice,
+                nxtStatus: naver.nxtStatus || '',
+                perpKrw: it.perpKrw,
+                refPriceKrw: (naver.krxClose && naver.krxClose > 0) ? naver.krxClose : it.refPriceKrw,
+                premiumPct: it.premiumPct !== undefined && it.premiumPct !== null ? Number(Number(it.premiumPct).toFixed(2)) : null
               };
             }
           });
@@ -493,53 +669,108 @@ async function fetchAllIndicators() {
       }
     }
 
-    function getStock(sym, fallbackPx, fallbackChg) {
-      const it = snapMap[sym];
-      if (it) {
-        const px = it.price !== undefined && it.price !== null ? it.price : fallbackPx;
-        const chg = it.changePct !== undefined && it.changePct !== null ? it.changePct : fallbackChg;
-        return [px, chg];
+    function resolveDomestic(hlSym, krxCode, bnSym, fallbackPx, fallbackChg, isKrwDisplay) {
+      const it = snapMap[hlSym] || {};
+      let baseKrw = (it.krxClose && it.krxClose > 0) ? it.krxClose : it.refPriceKrw;
+      if (baseKrw && baseKrw > 0) {
+        try { localStorage.setItem('cached_ref_' + hlSym, String(baseKrw)); } catch (e) {}
+      } else {
+        baseKrw = Number(localStorage.getItem('cached_ref_' + hlSym)) || 0;
       }
-      return [fallbackPx, fallbackChg];
-    }
 
-    const [skhx_px, skhx_chg] = getStock('SKHX', 1061.2, -0.35);
-    const [smsn_px, smsn_chg] = getStock('SMSN', 164.05, -2.68);
+      const bnUsd = binanceMap[bnSym];
+      let anchor = anchorMap[krxCode];
+      if (!anchor) {
+        const storedA = Number(localStorage.getItem('anchor_' + krxCode));
+        anchor = (storedA >= 0.95 && storedA <= 1.05) ? storedA : 1.0;
+      }
 
-    let sem_px = 964960, sem_chg = 2.22;
-    if (binanceSemText.status === 'fulfilled' && binanceSemText.value) {
-      try {
-        const bJson = JSON.parse(binanceSemText.value);
-        const bUsd = parseFloat(bJson.lastPrice || '716.0');
-        const fxRate = currentFxRate;
-        const perpKrw = bUsd * fxRate;
-        const refKrw = (snapMap['SAMSUNGEM'] && snapMap['SAMSUNGEM'].refPriceKrw) || 944000;
-        sem_px = Math.round(perpKrw);
-        if (refKrw > 0) {
-          sem_chg = Number((((perpKrw - refKrw) / refKrw) * 100).toFixed(2));
+      // 1순위: NXT 프리/애프터마켓 실체결가
+      if (String(it.nxtStatus).toUpperCase() === 'OPEN' && it.nxtPrice > 0 && baseKrw > 0) {
+        if (bnUsd > 0 && currentFxRate > 0) {
+          const selfA = it.nxtPrice / (bnUsd * currentFxRate);
+          if (selfA >= 0.95 && selfA <= 1.05) {
+            try { localStorage.setItem('anchor_' + krxCode, String(selfA)); } catch (e) {}
+          }
         }
-      } catch (e) {}
+        const chg = Number((((it.nxtPrice - baseKrw) / baseKrw) * 100).toFixed(2));
+        const px = isKrwDisplay ? Math.round(it.nxtPrice) : Number((it.nxtPrice / currentFxRate).toFixed(2));
+        return [px, chg, "KRX/NXT 실시간"];
+      }
+
+      // 2순위: KRX 정규장 네이버 공식 실시간
+      if (naverKrMap[krxCode]) {
+        const nk = naverKrMap[krxCode];
+        const px = nk.price ? (isKrwDisplay ? Math.round(nk.price) : Number((nk.price / currentFxRate).toFixed(2))) : (it.price || fallbackPx);
+        return [px, nk.changePct, "KRX 정규장 실시간"];
+      }
+
+      // 3순위: 야간·주말 Binance 선물 * 네이버 환율 * Anchor 보정
+      if (bnUsd > 0 && currentFxRate > 0 && baseKrw > 0) {
+        const estKrw = bnUsd * currentFxRate * anchor;
+        const chg = Number((((estKrw - baseKrw) / baseKrw) * 100).toFixed(2));
+        const px = isKrwDisplay ? Math.round(estKrw) : Number(bnUsd.toFixed(2));
+        return [px, chg, "Binance + Anchor"];
+      }
+
+      // 4순위 (백업): hlkr Hyperliquid
+      if (it.perpKrw > 0 && baseKrw > 0) {
+        const chg = Number((((it.perpKrw - baseKrw) / baseKrw) * 100).toFixed(2));
+        const px = isKrwDisplay ? Math.round(it.perpKrw) : (it.price || fallbackPx);
+        return [px, chg, "hlkr.co.kr"];
+      }
+      if (it.premiumPct !== null && it.premiumPct !== undefined) {
+        return [it.price || fallbackPx, it.premiumPct, "hlkr.co.kr"];
+      }
+      return [fallbackPx, fallbackChg, "cache"];
     }
 
-    const [mu_px, mu_chg] = getStock('MU', 908.2, 2.35);
-    const [pltr_px, pltr_chg] = getStock('PLTR', 185.0, 0.49);
-    const [nvda_px, nvda_chg] = getStock('NVDA', 204.4, -0.09);
-    const [meta_px, meta_chg] = getStock('META', 614.5, -0.09);
-    const [tsla_px, tsla_chg] = getStock('TSLA', 400.0, 0.06);
+    function resolveUs(hlSym, bnSym, fallbackPx, fallbackChg) {
+      const it = snapMap[hlSym] || {};
+      let refKrw = it.refPriceKrw;
+      if (refKrw && refKrw > 0) {
+        try { localStorage.setItem('cached_ref_' + hlSym, String(refKrw)); } catch (e) {}
+      } else {
+        refKrw = Number(localStorage.getItem('cached_ref_' + hlSym)) || 0;
+      }
+
+      const bnUsd = binanceMap[bnSym];
+      // 1순위: Binance 선물(유동성 약 8배 우위) * 네이버 환율 vs hlkr 종가 기준선
+      if (bnUsd > 0 && currentFxRate > 0 && refKrw > 0) {
+        const estKrw = bnUsd * currentFxRate;
+        const chg = Number((((estKrw - refKrw) / refKrw) * 100).toFixed(2));
+        return [Number(bnUsd.toFixed(2)), chg, "Binance Futures"];
+      }
+      // 2순위 (백업): hlkr Hyperliquid
+      if (it.premiumPct !== null && it.premiumPct !== undefined) {
+        return [it.price || fallbackPx, it.premiumPct, "hlkr.co.kr"];
+      }
+      return [fallbackPx, fallbackChg, "cache"];
+    }
+
+    const [skhx_px, skhx_chg, skhx_src] = resolveDomestic('SKHX', '000660', 'SKHYNIXUSDT', 876.0, 0.59, false);
+    const [smsn_px, smsn_chg, smsn_src] = resolveDomestic('SMSN', '005930', 'SAMSUNGUSDT', 136.2, -0.14, false);
+    const [sem_px, sem_chg, sem_src] = resolveDomestic('SAMSUNGEM', '009150', 'SAMSUNGEMUSDT', 921000, -0.11, true);
+
+    const [mu_px, mu_chg, mu_src] = resolveUs('MU', 'MUUSDT', 752.0, 0.7);
+    const [pltr_px, pltr_chg, pltr_src] = resolveUs('PLTR', 'PLTRUSDT', 206.8, -0.09);
+    const [nvda_px, nvda_chg, nvda_src] = resolveUs('NVDA', 'NVDAUSDT', 142.8, 0.62);
+    const [meta_px, meta_chg, meta_src] = resolveUs('META', 'METAUSDT', 729.8, -0.04);
+    const [tsla_px, tsla_chg, tsla_src] = resolveUs('TSLA', 'TSLAUSDT', 386.7, 0.06);
 
     const result = [
       item1,
       item2,
       item3,
       item4,
-      { id: "skhx", index: 5, name: "SK하이닉스", symbol: "SKHX", source: "hlkr.co.kr", hasChart: true, price: skhx_px, changePct: skhx_chg, currency: "$" },
-      { id: "smsn", index: 6, name: "삼성전자", symbol: "SMSN", source: "hlkr.co.kr", hasChart: true, price: smsn_px, changePct: smsn_chg, currency: "$" },
-      { id: "samsungem", index: 7, name: "삼성전기", symbol: "SAMSUNGEM", source: "hlkr.co.kr", hasChart: false, price: sem_px, changePct: sem_chg, currency: "KRW" },
-      { id: "mu", index: 8, name: "마이크론", symbol: "MU", source: "hlkr.co.kr/stocks/mu", hasChart: true, price: mu_px, changePct: mu_chg, currency: "$" },
-      { id: "pltr", index: 9, name: "팔란티어", symbol: "PLTR", source: "hlkr.co.kr/stocks/pltr", hasChart: true, price: pltr_px, changePct: pltr_chg, currency: "$" },
-      { id: "nvda", index: 10, name: "엔비디아", symbol: "NVDA", source: "hlkr.co.kr/stocks/nvda", hasChart: true, price: nvda_px, changePct: nvda_chg, currency: "$" },
-      { id: "meta", index: 11, name: "메타", symbol: "META", source: "hlkr.co.kr/stocks/meta", hasChart: true, price: meta_px, changePct: meta_chg, currency: "$" },
-      { id: "tsla", index: 12, name: "테슬라", symbol: "TSLA", source: "hlkr.co.kr/stocks/tsla", hasChart: true, price: tsla_px, changePct: tsla_chg, currency: "$" }
+      { id: "skhx", index: 5, name: "SK하이닉스", symbol: "SKHX", source: skhx_src, hasChart: true, price: skhx_px, changePct: skhx_chg, currency: "$" },
+      { id: "smsn", index: 6, name: "삼성전자", symbol: "SMSN", source: smsn_src, hasChart: true, price: smsn_px, changePct: smsn_chg, currency: "$" },
+      { id: "samsungem", index: 7, name: "삼성전기", symbol: "SAMSUNGEM", source: sem_src, hasChart: false, price: sem_px, changePct: sem_chg, currency: "KRW" },
+      { id: "mu", index: 8, name: "마이크론", symbol: "MU", source: mu_src, hasChart: true, price: mu_px, changePct: mu_chg, currency: "$" },
+      { id: "pltr", index: 9, name: "팔란티어", symbol: "PLTR", source: pltr_src, hasChart: true, price: pltr_px, changePct: pltr_chg, currency: "$" },
+      { id: "nvda", index: 10, name: "엔비디아", symbol: "NVDA", source: nvda_src, hasChart: true, price: nvda_px, changePct: nvda_chg, currency: "$" },
+      { id: "meta", index: 11, name: "메타", symbol: "META", source: meta_src, hasChart: true, price: meta_px, changePct: meta_chg, currency: "$" },
+      { id: "tsla", index: 12, name: "테슬라", symbol: "TSLA", source: tsla_src, hasChart: true, price: tsla_px, changePct: tsla_chg, currency: "$" }
     ];
 
     try {

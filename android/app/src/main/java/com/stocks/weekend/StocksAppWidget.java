@@ -37,10 +37,12 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -61,8 +63,8 @@ public class StocksAppWidget extends AppWidgetProvider {
     private static final long MAX_HISTORY_MS = 24 * 60 * 60 * 1000L; // 24 Hours
     private static final String BACKUP_FILE_NAME = "stocks_24h_history_backup.json";
 
-    // 6-thread pool for ultra-fast parallel network fetching (completes in ~0.5s)
-    private static final ExecutorService networkPool = Executors.newFixedThreadPool(6);
+    // 8-thread pool for ultra-fast parallel network fetching (completes in ~0.5s)
+    private static final ExecutorService networkPool = Executors.newFixedThreadPool(8);
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean isSyncInProgress = new AtomicBoolean(false);
 
@@ -324,15 +326,30 @@ public class StocksAppWidget extends AppWidgetProvider {
                 SharedPreferences.Editor editor = prefs.edit();
 
                 final double[] fxRateHolder = new double[]{ prefs.getFloat(PREF_CACHE_PREFIX + "fx_rate", 1346.0f) };
-                final double[] semRefKrwHolder = new double[]{ prefs.getFloat(PREF_CACHE_PREFIX + "sem_ref_price", 944000.0f) };
-                final double[] binanceLastPxHolder = new double[]{ Double.NaN };
+                final String[] snapJsonHolder = new String[1];
+                final Map<String, Double> binanceMap = new ConcurrentHashMap<>();
+                final Map<String, Double> yasunAnchorMap = new ConcurrentHashMap<>();
+                final Map<String, Double> yasunChgMap = new ConcurrentHashMap<>();
+                final Map<String, Double> naverKrChgMap = new ConcurrentHashMap<>();
 
-                // Use CountDownLatch to coordinate parallel fetches
-                int taskCount = isWeekend ? 4 : 6;
+                final double[] wKospiHolder = new double[]{ Double.NaN };
+                final double[] wNdqHolder = new double[]{ Double.NaN };
+                final double[] wTechHolder = new double[]{ Double.NaN };
+                final double[] wOilHolder = new double[]{ Double.NaN };
+
+                final double[] dKospiActiveHolder = new double[]{ Double.NaN };
+                final double[] dKospiFallbackHolder = new double[]{ Double.NaN };
+                final double[] dNdqHolder = new double[]{ Double.NaN };
+                final double[] dSpxHolder = new double[]{ Double.NaN };
+                final double[] dWtiHolder = new double[]{ Double.NaN };
+
+                final boolean krRegularNow = !isWeekend && isKrRegularSession();
+                // Tasks: (isWeekend ? 3 : 4) index tasks + 4 common tasks (snapshot, binance, anchor, yasunPrices) + (krRegularNow ? 1 : 0)
+                int taskCount = (isWeekend ? 3 : 4) + 4 + (krRegularNow ? 1 : 0);
                 CountDownLatch latch = new CountDownLatch(taskCount);
 
                 if (isWeekend) {
-                    // Task W1: 코스피 주말 세션 (다중 백업: weekend-session -> kospi-futures -> IG -> Yahoo EWY)
+                    // Task W1: 코스피 주말 세션 (다중 백업: weekend-session -> kospi-futures -> IG -> Yahoo EWY -> yasun ^KS200)
                     networkPool.execute(() -> {
                         try {
                             double val = Double.NaN;
@@ -345,11 +362,7 @@ public class StocksAppWidget extends AppWidgetProvider {
                                 }
                                 if (wObj.has("nasdaq")) {
                                     double nqVal = wObj.getJSONObject("nasdaq").optDouble("changePct", Double.NaN);
-                                    if (!Double.isNaN(nqVal)) {
-                                        double rNq = Math.round(nqVal * 100.0) / 100.0;
-                                        saveStock(editor, prefs, "w_nq100", rNq, nowTs);
-                                        saveStock(editor, prefs, "ndx", rNq, nowTs);
-                                    }
+                                    if (!Double.isNaN(nqVal)) wNdqHolder[0] = Math.round(nqVal * 100.0) / 100.0;
                                 }
                             }
                             if (Double.isNaN(val)) {
@@ -371,10 +384,7 @@ public class StocksAppWidget extends AppWidgetProvider {
                                 String ewyJson = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/EWY?interval=15m&range=1d&_t=" + nowTs);
                                 val = parseYahooChangeAndSeed(ewyJson, "kmngt", prefs, editor, nowTs);
                             }
-                            if (!Double.isNaN(val)) {
-                                saveStock(editor, prefs, "kmngt", val, nowTs);
-                                saveStock(editor, prefs, "w_kr200", val, nowTs);
-                            }
+                            wKospiHolder[0] = val;
                         } catch (Exception ignored) {}
                         finally { latch.countDown(); }
                     });
@@ -383,8 +393,7 @@ public class StocksAppWidget extends AppWidgetProvider {
                     networkPool.execute(() -> {
                         try {
                             String html = fetchHttp("https://www.ig.com/en/indices/markets-indices/weekend-us-tech-100-e1?_t=" + nowTs);
-                            double val = parseIgChange(html);
-                            if (!Double.isNaN(val)) saveStock(editor, prefs, "w_tech", val, nowTs);
+                            wTechHolder[0] = parseIgChange(html);
                         } catch (Exception ignored) {}
                         finally { latch.countDown(); }
                     });
@@ -393,25 +402,21 @@ public class StocksAppWidget extends AppWidgetProvider {
                     networkPool.execute(() -> {
                         try {
                             String html = fetchHttp("https://www.ig.com/en/indices/markets-indices/weekend-oil---us-crude?_t=" + nowTs);
-                            double val = parseIgChange(html);
-                            if (!Double.isNaN(val)) { saveStock(editor, prefs, "w_oil", val, nowTs); saveStock(editor, prefs, "wti", val, nowTs); }
+                            wOilHolder[0] = parseIgChange(html);
                         } catch (Exception ignored) {}
                         finally { latch.countDown(); }
                     });
 
                 } else {
-                    // Task D1: 코스피 (주간선물 / 야간선물 자동전환 및 다중 백업: kospiDay/kospiNgt -> weekend -> weekend-session -> Yahoo EWY -> IG)
+                    // Task D1: 코스피 (주간/야간 선물 우선 -> yasun ^KS200 LS피드 -> weekend -> weekend-session -> Yahoo EWY -> IG)
                     networkPool.execute(() -> {
                         try {
                             double val = Double.NaN;
+                            boolean activeFound = false;
                             String kFutJson = fetchHttp("https://hlkr.co.kr/api/kospi-futures?_t=" + nowTs);
                             if (kFutJson != null) {
                                 JSONObject kObj = new JSONObject(kFutJson);
-                                java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Seoul"));
-                                int hour = cal.get(java.util.Calendar.HOUR_OF_DAY);
-                                int min = cal.get(java.util.Calendar.MINUTE);
-                                int totalMin = hour * 60 + min;
-                                boolean isDaytime = (totalMin >= 8 * 60 + 30 && totalMin < 18 * 60);
+                                boolean isDaytime = isKrDayFuturesTime();
 
                                 JSONObject dayObj = kObj.optJSONObject("kospiDay");
                                 JSONObject ngtObj = kObj.optJSONObject("kospiNgt");
@@ -420,8 +425,10 @@ public class StocksAppWidget extends AppWidgetProvider {
 
                                 if (dayOn && dayObj != null && !dayObj.isNull("changePct")) {
                                     val = dayObj.optDouble("changePct", Double.NaN);
+                                    activeFound = !Double.isNaN(val);
                                 } else if (ngtOn && ngtObj != null && !ngtObj.isNull("changePct")) {
                                     val = ngtObj.optDouble("changePct", Double.NaN);
+                                    activeFound = !Double.isNaN(val);
                                 } else if (isDaytime) {
                                     if (dayObj != null && !dayObj.isNull("changePct")) {
                                         val = dayObj.optDouble("changePct", Double.NaN);
@@ -468,9 +475,10 @@ public class StocksAppWidget extends AppWidgetProvider {
                                 }
                                 if (!Double.isNaN(igVal)) val = igVal;
                             }
-                            if (!Double.isNaN(val)) {
-                                saveStock(editor, prefs, "kmngt", val, nowTs);
-                                saveStock(editor, prefs, "w_kr200", val, nowTs);
+                            if (activeFound) {
+                                dKospiActiveHolder[0] = val;
+                            } else {
+                                dKospiFallbackHolder[0] = val;
                             }
                         } catch (Exception ignored) {}
                         finally { latch.countDown(); }
@@ -481,13 +489,11 @@ public class StocksAppWidget extends AppWidgetProvider {
                         try {
                             String nqJson = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?interval=15m&range=1d&_t=" + nowTs);
                             double val = parseYahooChangeAndSeed(nqJson, "ndx", prefs, editor, nowTs);
-                            if (!Double.isNaN(val)) {
-                                saveStock(editor, prefs, "ndx", val, nowTs); saveStock(editor, prefs, "w_nq100", val, nowTs);
-                            } else {
+                            if (Double.isNaN(val)) {
                                 String marketHtml = fetchHttp("https://hlkr.co.kr/market?_t=" + nowTs);
-                                double fbVal = parseMarketChange(marketHtml, "nasdaq");
-                                if (!Double.isNaN(fbVal)) saveStock(editor, prefs, "ndx", fbVal, nowTs);
+                                val = parseMarketChange(marketHtml, "nasdaq");
                             }
+                            dNdqHolder[0] = val;
                         } catch (Exception ignored) {}
                         finally { latch.countDown(); }
                     });
@@ -497,13 +503,11 @@ public class StocksAppWidget extends AppWidgetProvider {
                         try {
                             String esJson = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/ES=F?interval=15m&range=1d&_t=" + nowTs);
                             double val = parseYahooChangeAndSeed(esJson, "spx", prefs, editor, nowTs);
-                            if (!Double.isNaN(val)) {
-                                saveStock(editor, prefs, "spx", val, nowTs);
-                            } else {
+                            if (Double.isNaN(val)) {
                                 String marketHtml = fetchHttp("https://hlkr.co.kr/market?_t=" + nowTs);
-                                double fbVal = parseMarketChange(marketHtml, "sp500");
-                                if (!Double.isNaN(fbVal)) saveStock(editor, prefs, "spx", fbVal, nowTs);
+                                val = parseMarketChange(marketHtml, "sp500");
                             }
+                            dSpxHolder[0] = val;
                         } catch (Exception ignored) {}
                         finally { latch.countDown(); }
                     });
@@ -513,107 +517,170 @@ public class StocksAppWidget extends AppWidgetProvider {
                         try {
                             String clJson = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/CL=F?interval=15m&range=1d&_t=" + nowTs);
                             double val = parseYahooChangeAndSeed(clJson, "wti", prefs, editor, nowTs);
-                            if (!Double.isNaN(val)) {
-                                saveStock(editor, prefs, "wti", val, nowTs); saveStock(editor, prefs, "w_oil", val, nowTs);
-                            } else {
+                            if (Double.isNaN(val)) {
                                 String macroJson = fetchHttp("https://hlkr.co.kr/api/dash-macro?_t=" + nowTs);
-                                double fbVal = parseMacroChange(macroJson, "wti");
-                                if (!Double.isNaN(fbVal)) saveStock(editor, prefs, "wti", fbVal, nowTs);
+                                val = parseMacroChange(macroJson, "wti");
+                            }
+                            dWtiHolder[0] = val;
+                        } catch (Exception ignored) {}
+                        finally { latch.countDown(); }
+                    });
+                }
+
+                // Task Common 1: hlkr 스냅샷 수신 (환율, KRX/NXT 현물 정보, Hyperliquid 백업 및 미국종목 기준가)
+                networkPool.execute(() -> {
+                    try {
+                        snapJsonHolder[0] = fetchHttp("https://hlkr.co.kr/api/snapshot?_t=" + nowTs);
+                    } catch (Exception ignored) {}
+                    finally { latch.countDown(); }
+                });
+
+                // Task Common 2: 바이낸스 선물 전 종목 일괄 시세 수신 (SKHX, SMSN, SAMSUNGEM, MU, PLTR, NVDA, META, TSLA)
+                networkPool.execute(() -> {
+                    try {
+                        String batchJson = fetchHttp("https://fapi.binance.com/fapi/v1/ticker/price?_t=" + nowTs);
+                        if (batchJson != null) {
+                            parseBinancePrices(batchJson, binanceMap);
+                        }
+                        if (!binanceMap.containsKey("SAMSUNGEMUSDT")) {
+                            String singleJson = fetchHttp("https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=SAMSUNGEMUSDT&_t=" + nowTs);
+                            if (singleJson != null) {
+                                JSONObject bObj = new JSONObject(singleJson);
+                                double px = bObj.optDouble("lastPrice", Double.NaN);
+                                if (!Double.isNaN(px) && px > 0) binanceMap.put("SAMSUNGEMUSDT", px);
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                    finally { latch.countDown(); }
+                });
+
+                // Task Common 3: yasun.gg kr-anchor 괴리율 보정 계수 수신
+                networkPool.execute(() -> {
+                    try {
+                        String anchorJson = fetchHttp("https://yasun.gg/api/kr-anchor?_t=" + nowTs);
+                        if (anchorJson != null) {
+                            parseKrAnchor(anchorJson, yasunAnchorMap);
+                        }
+                    } catch (Exception ignored) {}
+                    finally { latch.countDown(); }
+                });
+
+                // Task Common 4: yasun.gg 통합 시세 수신 (^KS200 LS증권 피드, NAS100USDT, CLUSD 백업)
+                networkPool.execute(() -> {
+                    try {
+                        String yPricesJson = fetchHttp("https://yasun.gg/api/prices?_t=" + nowTs);
+                        if (yPricesJson != null) {
+                            parseYasunPrices(yPricesJson, yasunChgMap);
+                        }
+                    } catch (Exception ignored) {}
+                    finally { latch.countDown(); }
+                });
+
+                // Task Common 5 (평일 KRX 정규장 09:00~15:30 전용): 네이버 공식 KRX 실시간 등락률 직접 수신
+                if (krRegularNow) {
+                    networkPool.execute(() -> {
+                        try {
+                            String[] codes = {"000660", "005930", "009150"};
+                            for (String code : codes) {
+                                double pct = fetchNaverKrChange(code);
+                                if (!Double.isNaN(pct)) {
+                                    naverKrChgMap.put(code, pct);
+                                }
                             }
                         } catch (Exception ignored) {}
                         finally { latch.countDown(); }
                     });
                 }
 
-                // Task Common 1: 개별 주식 스냅샷 (SKHX, SMSN, MU, PLTR, NVDA, META, TSLA, SAMSUNGEM ref, fx.rate)
-                networkPool.execute(() -> {
-                    try {
-                        String snapJson = fetchHttp("https://hlkr.co.kr/api/snapshot?_t=" + nowTs);
-                        if (snapJson != null) {
-                            JSONObject snapObj = new JSONObject(snapJson);
-                            JSONObject fxObj = snapObj.optJSONObject("fx");
-                            if (fxObj != null) {
-                                // Use official Naver USD/KRW rate to match hlkr's perpKrw calculation (avoids Upbit USDC kimchi premium distortion)
-                                double r = fxObj.optDouble("naverUsdKrw", Double.NaN);
-                                if (Double.isNaN(r) || r <= 0) {
-                                    r = fxObj.optDouble("rate", Double.NaN);
-                                }
-                                if (!Double.isNaN(r) && r > 0) {
-                                    fxRateHolder[0] = r;
-                                    editor.putFloat(PREF_CACHE_PREFIX + "fx_rate", (float) r);
-                                }
-                            }
-
-                            JSONArray assets = snapObj.optJSONArray("assets");
-                            if (assets != null) {
-                                for (int i = 0; i < assets.length(); i++) {
-                                    JSONObject it = assets.getJSONObject(i);
-                                    JSONObject assetObj = it.optJSONObject("asset");
-                                    String sym = assetObj != null ? assetObj.optString("symbol") : it.optString("symbol");
-
-                                    // Domestic stocks (SKHX, SMSN): Calculate against actual KRX close to avoid NXT aftermarket distortion (e.g. 0.64% vs 2~3%)
-                                    double val = Double.NaN;
-                                    JSONObject naverObj = it.optJSONObject("naver");
-                                    double krxClose = naverObj != null ? naverObj.optDouble("krxClose", Double.NaN) : Double.NaN;
-                                    double perpKrw = it.optDouble("perpKrw", Double.NaN);
-
-                                    if (("SKHX".equals(sym) || "SMSN".equals(sym)) && !Double.isNaN(krxClose) && krxClose > 0 && !Double.isNaN(perpKrw) && perpKrw > 0) {
-                                        val = Math.round(((perpKrw - krxClose) / krxClose) * 10000.0) / 100.0;
-                                    } else {
-                                        double prem = it.optDouble("premiumPct", Double.NaN);
-                                        if (!Double.isNaN(prem)) {
-                                            val = Math.round(prem * 100.0) / 100.0;
-                                        }
-                                    }
-
-                                    if (!Double.isNaN(val)) {
-                                        if ("SKHX".equals(sym)) saveStock(editor, prefs, "skhx", val, nowTs);
-                                        else if ("SMSN".equals(sym)) saveStock(editor, prefs, "smsn", val, nowTs);
-                                        else if ("MU".equals(sym)) saveStock(editor, prefs, "mu", val, nowTs);
-                                        else if ("PLTR".equals(sym)) saveStock(editor, prefs, "pltr", val, nowTs);
-                                        else if ("NVDA".equals(sym)) saveStock(editor, prefs, "nvda", val, nowTs);
-                                        else if ("META".equals(sym)) saveStock(editor, prefs, "meta", val, nowTs);
-                                        else if ("TSLA".equals(sym)) saveStock(editor, prefs, "tsla", val, nowTs);
-                                    }
-                                    if ("SAMSUNGEM".equals(sym)) {
-                                        // Use naver.krxClose first (same as SKHX/SMSN) to avoid NXT aftermarket distortion, fallback to refPriceKrw
-                                        double ref = (!Double.isNaN(krxClose) && krxClose > 0) ? krxClose : it.optDouble("refPriceKrw", Double.NaN);
-                                        if (!Double.isNaN(ref) && ref > 0) {
-                                            semRefKrwHolder[0] = ref;
-                                            editor.putFloat(PREF_CACHE_PREFIX + "sem_ref_price", (float) ref);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } catch (Exception ignored) {}
-                    finally { latch.countDown(); }
-                });
-
-                // Task Common 2: 삼성전기 바이낸스 선물 시세 수신
-                networkPool.execute(() -> {
-                    try {
-                        String binanceJson = fetchHttp("https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=SAMSUNGEMUSDT&_t=" + nowTs);
-                        if (binanceJson != null) {
-                            JSONObject bObj = new JSONObject(binanceJson);
-                            double lastPx = bObj.optDouble("lastPrice", Double.NaN);
-                            if (!Double.isNaN(lastPx) && lastPx > 0) {
-                                binanceLastPxHolder[0] = lastPx;
-                            }
-                        }
-                    } catch (Exception ignored) {}
-                    finally { latch.countDown(); }
-                });
-
                 // Wait up to 5 seconds for all parallel network calls to complete
                 latch.await(5000, TimeUnit.MILLISECONDS);
 
-                // Calculate 삼성전기 (Binance USDT * Realtime FX Rate vs Reference KRW Price)
-                if (!Double.isNaN(binanceLastPxHolder[0]) && semRefKrwHolder[0] > 0) {
-                    double perpKrw = binanceLastPxHolder[0] * fxRateHolder[0];
-                    double semChg = Math.round(((perpKrw - semRefKrwHolder[0]) / semRefKrwHolder[0]) * 10000.0) / 100.0;
-                    saveStock(editor, prefs, "sem", semChg, nowTs);
+                // Post-Latch 1: 지수 및 원자재 확정 + yasun.gg 백업 반영
+                if (isWeekend) {
+                    double kVal = !Double.isNaN(wKospiHolder[0]) ? wKospiHolder[0] : getMapDouble(yasunChgMap, "^KS200");
+                    if (!Double.isNaN(kVal)) {
+                        saveStock(editor, prefs, "kmngt", kVal, nowTs);
+                        saveStock(editor, prefs, "w_kr200", kVal, nowTs);
+                    }
+                    double tVal = !Double.isNaN(wTechHolder[0]) ? wTechHolder[0] : getMapDouble(yasunChgMap, "NAS100USDT");
+                    if (!Double.isNaN(tVal)) saveStock(editor, prefs, "w_tech", tVal, nowTs);
+
+                    double nVal = !Double.isNaN(wNdqHolder[0]) ? wNdqHolder[0] : getMapDouble(yasunChgMap, "NAS100USDT");
+                    if (Double.isNaN(nVal)) nVal = tVal;
+                    if (!Double.isNaN(nVal)) {
+                        saveStock(editor, prefs, "w_nq100", nVal, nowTs);
+                        saveStock(editor, prefs, "ndx", nVal, nowTs);
+                    }
+
+                    double oVal = !Double.isNaN(wOilHolder[0]) ? wOilHolder[0] : getMapDouble(yasunChgMap, "CLUSD");
+                    if (!Double.isNaN(oVal)) {
+                        saveStock(editor, prefs, "w_oil", oVal, nowTs);
+                        saveStock(editor, prefs, "wti", oVal, nowTs);
+                    }
+                } else {
+                    double kVal = dKospiActiveHolder[0];
+                    if (Double.isNaN(kVal) && isKrActiveFuturesSession()) {
+                        kVal = getMapDouble(yasunChgMap, "^KS200");
+                    }
+                    if (Double.isNaN(kVal)) kVal = dKospiFallbackHolder[0];
+                    if (Double.isNaN(kVal)) kVal = getMapDouble(yasunChgMap, "^KS200");
+                    if (!Double.isNaN(kVal)) {
+                        saveStock(editor, prefs, "kmngt", kVal, nowTs);
+                        saveStock(editor, prefs, "w_kr200", kVal, nowTs);
+                    }
+
+                    double nVal = !Double.isNaN(dNdqHolder[0]) ? dNdqHolder[0] : getMapDouble(yasunChgMap, "NAS100USDT");
+                    if (!Double.isNaN(nVal)) {
+                        saveStock(editor, prefs, "ndx", nVal, nowTs);
+                        saveStock(editor, prefs, "w_nq100", nVal, nowTs);
+                    }
+
+                    if (!Double.isNaN(dSpxHolder[0])) saveStock(editor, prefs, "spx", dSpxHolder[0], nowTs);
+
+                    double oVal = !Double.isNaN(dWtiHolder[0]) ? dWtiHolder[0] : getMapDouble(yasunChgMap, "CLUSD");
+                    if (!Double.isNaN(oVal)) {
+                        saveStock(editor, prefs, "wti", oVal, nowTs);
+                        saveStock(editor, prefs, "w_oil", oVal, nowTs);
+                    }
                 }
+
+                // Post-Latch 2: 개별 주식 8종목 통합 산출 (KR 3종목: 현물/NXT -> Binance*환율*Anchor -> hlkr 백업, US 5종목: Binance*환율 -> hlkr 백업)
+                Map<String, JSONObject> snapAssetMap = new HashMap<>();
+                if (snapJsonHolder[0] != null) {
+                    try {
+                        JSONObject snapObj = new JSONObject(snapJsonHolder[0]);
+                        JSONObject fxObj = snapObj.optJSONObject("fx");
+                        if (fxObj != null) {
+                            double r = fxObj.optDouble("naverUsdKrw", Double.NaN);
+                            if (Double.isNaN(r) || r <= 0) r = fxObj.optDouble("rate", Double.NaN);
+                            if (!Double.isNaN(r) && r > 0) {
+                                fxRateHolder[0] = r;
+                                editor.putFloat(PREF_CACHE_PREFIX + "fx_rate", (float) r);
+                            }
+                        }
+                        JSONArray assets = snapObj.optJSONArray("assets");
+                        if (assets != null) {
+                            for (int i = 0; i < assets.length(); i++) {
+                                JSONObject it = assets.getJSONObject(i);
+                                JSONObject assetObj = it.optJSONObject("asset");
+                                String sym = assetObj != null ? assetObj.optString("symbol") : it.optString("symbol");
+                                if (sym != null && !sym.isEmpty()) snapAssetMap.put(sym, it);
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+
+                // 국내 3종목 (SK하이닉스, 삼성전자, 삼성전기)
+                processDomesticStock(editor, prefs, "skhx", "SKHX", "000660", "SKHYNIXUSDT", snapAssetMap.get("SKHX"), fxRateHolder[0], binanceMap, yasunAnchorMap, naverKrChgMap, nowTs);
+                processDomesticStock(editor, prefs, "smsn", "SMSN", "005930", "SAMSUNGUSDT", snapAssetMap.get("SMSN"), fxRateHolder[0], binanceMap, yasunAnchorMap, naverKrChgMap, nowTs);
+                processDomesticStock(editor, prefs, "sem", "SAMSUNGEM", "009150", "SAMSUNGEMUSDT", snapAssetMap.get("SAMSUNGEM"), fxRateHolder[0], binanceMap, yasunAnchorMap, naverKrChgMap, nowTs);
+
+                // 미국 5종목 (MU, PLTR, NVDA, META, TSLA)
+                processUsStock(editor, prefs, "mu", "MU", "MUUSDT", snapAssetMap.get("MU"), fxRateHolder[0], binanceMap, nowTs);
+                processUsStock(editor, prefs, "pltr", "PLTR", "PLTRUSDT", snapAssetMap.get("PLTR"), fxRateHolder[0], binanceMap, nowTs);
+                processUsStock(editor, prefs, "nvda", "NVDA", "NVDAUSDT", snapAssetMap.get("NVDA"), fxRateHolder[0], binanceMap, nowTs);
+                processUsStock(editor, prefs, "meta", "META", "METAUSDT", snapAssetMap.get("META"), fxRateHolder[0], binanceMap, nowTs);
+                processUsStock(editor, prefs, "tsla", "TSLA", "TSLAUSDT", snapAssetMap.get("TSLA"), fxRateHolder[0], binanceMap, nowTs);
 
                 // Commit updated cache
                 String timeStr = new SimpleDateFormat("HH:mm", Locale.KOREA).format(new Date());
@@ -648,6 +715,225 @@ public class StocksAppWidget extends AppWidgetProvider {
                 });
             }
         });
+    }
+
+    private static boolean isKrDayFuturesTime() {
+        java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Seoul"));
+        int totalMin = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE);
+        return (totalMin >= 8 * 60 + 30 && totalMin < 18 * 60);
+    }
+
+    private static boolean isKrActiveFuturesSession() {
+        java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Seoul"));
+        int totalMin = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE);
+        return (totalMin >= 8 * 60 + 45 && totalMin < 15 * 60 + 45)
+                || (totalMin >= 18 * 60)
+                || (totalMin < 6 * 60);
+    }
+
+    private static boolean isKrRegularSession() {
+        java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Seoul"));
+        int day = cal.get(java.util.Calendar.DAY_OF_WEEK);
+        if (day == java.util.Calendar.SATURDAY || day == java.util.Calendar.SUNDAY) return false;
+        int totalMin = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE);
+        return (totalMin >= 9 * 60 && totalMin < 15 * 60 + 30);
+    }
+
+    private static double getMapDouble(Map<String, Double> map, String key) {
+        Double v = map.get(key);
+        return v != null ? v : Double.NaN;
+    }
+
+    private static void parseBinancePrices(String json, Map<String, Double> out) {
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                try {
+                    JSONObject o = arr.getJSONObject(i);
+                    String sym = o.optString("symbol");
+                    if (sym != null && !sym.isEmpty()) {
+                        String pxStr = o.optString("price", "");
+                        if (!pxStr.isEmpty()) {
+                            double px = Double.parseDouble(pxStr);
+                            if (!Double.isNaN(px) && px > 0) out.put(sym, px);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static void parseKrAnchor(String json, Map<String, Double> out) {
+        try {
+            JSONObject obj = new JSONObject(json);
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String code = keys.next();
+                JSONObject item = obj.optJSONObject(code);
+                if (item != null) {
+                    double r = item.optDouble("r", Double.NaN);
+                    if (!Double.isNaN(r) && r >= 0.95 && r <= 1.05) {
+                        out.put(code, r);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static void parseYasunPrices(String json, Map<String, Double> outChg) {
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                String sym = o.optString("symbol");
+                double chg = o.optDouble("changePercent", Double.NaN);
+                if (sym != null && !sym.isEmpty() && !Double.isNaN(chg)) {
+                    outChg.put(sym, Math.round(chg * 100.0) / 100.0);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static double fetchNaverKrChange(String krxCode) {
+        try {
+            String body = fetchHttp("https://m.stock.naver.com/api/stock/" + krxCode + "/basic?_t=" + System.currentTimeMillis());
+            if (body == null) return Double.NaN;
+            JSONObject obj = new JSONObject(body);
+            String mStatus = obj.optString("marketStatus", "");
+            JSONObject over = obj.optJSONObject("overMarketPriceInfo");
+            boolean overOpen = over != null && "OPEN".equalsIgnoreCase(over.optString("overMarketStatus", ""));
+            if ("OPEN".equalsIgnoreCase(mStatus) && !overOpen) {
+                double ratio = Double.parseDouble(obj.optString("fluctuationsRatio", "NaN"));
+                if (!Double.isNaN(ratio)) return Math.round(ratio * 100.0) / 100.0;
+            }
+        } catch (Exception ignored) {}
+        return Double.NaN;
+    }
+
+    private static void processDomesticStock(
+            SharedPreferences.Editor editor,
+            SharedPreferences prefs,
+            String widgetKey,
+            String hlSym,
+            String krxCode,
+            String bnSym,
+            JSONObject snapItem,
+            double fxRate,
+            Map<String, Double> binanceMap,
+            Map<String, Double> yasunAnchorMap,
+            Map<String, Double> naverKrChgMap,
+            long nowTs) {
+        double krxClose = Double.NaN;
+        double nxtPrice = Double.NaN;
+        String nxtStatus = "";
+        double hlPerpKrw = Double.NaN;
+        double refPriceKrw = Double.NaN;
+        double hlPrem = Double.NaN;
+
+        if (snapItem != null) {
+            JSONObject naverObj = snapItem.optJSONObject("naver");
+            if (naverObj != null) {
+                krxClose = naverObj.optDouble("krxClose", Double.NaN);
+                nxtPrice = naverObj.optDouble("nxtPrice", Double.NaN);
+                nxtStatus = naverObj.optString("nxtStatus", "");
+            }
+            hlPerpKrw = snapItem.optDouble("perpKrw", Double.NaN);
+            refPriceKrw = snapItem.optDouble("refPriceKrw", Double.NaN);
+            hlPrem = snapItem.optDouble("premiumPct", Double.NaN);
+        }
+
+        double baselineKrw = (!Double.isNaN(krxClose) && krxClose > 0) ? krxClose : refPriceKrw;
+        if (!Double.isNaN(baselineKrw) && baselineKrw > 0) {
+            editor.putFloat(PREF_CACHE_PREFIX + "ref_" + widgetKey, (float) baselineKrw);
+        } else {
+            double cached = prefs.getFloat(PREF_CACHE_PREFIX + "ref_" + widgetKey, 0f);
+            if (cached > 0) baselineKrw = cached;
+        }
+
+        double bnUsd = getMapDouble(binanceMap, bnSym);
+        double anchor = getMapDouble(yasunAnchorMap, krxCode);
+        if (!Double.isNaN(anchor)) {
+            editor.putFloat(PREF_CACHE_PREFIX + "anchor_" + krxCode, (float) anchor);
+        }
+
+        double val = Double.NaN;
+
+        // 1순위 (평일 NXT 프리/애프터마켓 08:00~08:50, 15:30~20:00): 실제 NXT 체결가 사용 (오차 0%)
+        if ("OPEN".equalsIgnoreCase(nxtStatus) && !Double.isNaN(nxtPrice) && nxtPrice > 0 && !Double.isNaN(baselineKrw) && baselineKrw > 0) {
+            val = Math.round(((nxtPrice - baselineKrw) / baselineKrw) * 10000.0) / 100.0;
+            if (!Double.isNaN(bnUsd) && bnUsd > 0 && fxRate > 0) {
+                double selfAnchor = nxtPrice / (bnUsd * fxRate);
+                if (selfAnchor >= 0.95 && selfAnchor <= 1.05) {
+                    editor.putFloat(PREF_CACHE_PREFIX + "anchor_" + krxCode, (float) selfAnchor);
+                }
+            }
+        }
+
+        // 2순위 (평일 KRX 정규장 09:00~15:30): 네이버 공식 KRX 실시간 등락률
+        if (Double.isNaN(val)) {
+            double naverChg = getMapDouble(naverKrChgMap, krxCode);
+            if (!Double.isNaN(naverChg)) val = naverChg;
+        }
+
+        // 3순위 (야간 20:00~08:00 및 주말 24시간): Binance 선물(고유동성) * 네이버 환율 * Anchor 보정계수
+        if (Double.isNaN(val) && !Double.isNaN(bnUsd) && bnUsd > 0 && fxRate > 0 && !Double.isNaN(baselineKrw) && baselineKrw > 0) {
+            double useAnchor = !Double.isNaN(anchor) ? anchor : prefs.getFloat(PREF_CACHE_PREFIX + "anchor_" + krxCode, 1.0f);
+            if (useAnchor < 0.95 || useAnchor > 1.05) useAnchor = 1.0;
+            double estKrw = bnUsd * fxRate * useAnchor;
+            val = Math.round(((estKrw - baselineKrw) / baselineKrw) * 10000.0) / 100.0;
+        }
+
+        // 4순위 (백업): hlkr Hyperliquid perpKrw / premiumPct
+        if (Double.isNaN(val)) {
+            if (!Double.isNaN(hlPerpKrw) && hlPerpKrw > 0 && !Double.isNaN(baselineKrw) && baselineKrw > 0) {
+                val = Math.round(((hlPerpKrw - baselineKrw) / baselineKrw) * 10000.0) / 100.0;
+            } else if (!Double.isNaN(hlPrem)) {
+                val = Math.round(hlPrem * 100.0) / 100.0;
+            }
+        }
+
+        if (!Double.isNaN(val)) {
+            saveStock(editor, prefs, widgetKey, val, nowTs);
+        }
+    }
+
+    private static void processUsStock(
+            SharedPreferences.Editor editor,
+            SharedPreferences prefs,
+            String widgetKey,
+            String hlSym,
+            String bnSym,
+            JSONObject snapItem,
+            double fxRate,
+            Map<String, Double> binanceMap,
+            long nowTs) {
+        double refPriceKrw = snapItem != null ? snapItem.optDouble("refPriceKrw", Double.NaN) : Double.NaN;
+        double hlPrem = snapItem != null ? snapItem.optDouble("premiumPct", Double.NaN) : Double.NaN;
+
+        if (!Double.isNaN(refPriceKrw) && refPriceKrw > 0) {
+            editor.putFloat(PREF_CACHE_PREFIX + "ref_" + widgetKey, (float) refPriceKrw);
+        } else {
+            double cached = prefs.getFloat(PREF_CACHE_PREFIX + "ref_" + widgetKey, 0f);
+            if (cached > 0) refPriceKrw = cached;
+        }
+
+        double bnUsd = getMapDouble(binanceMap, bnSym);
+        double val = Double.NaN;
+
+        // 1순위: Binance 선물(유동성 약 8배 우위) * 네이버 환율 vs hlkr 종가 기준선
+        if (!Double.isNaN(bnUsd) && bnUsd > 0 && fxRate > 0 && !Double.isNaN(refPriceKrw) && refPriceKrw > 0) {
+            double estKrw = bnUsd * fxRate;
+            val = Math.round(((estKrw - refPriceKrw) / refPriceKrw) * 10000.0) / 100.0;
+        }
+
+        // 2순위 (백업): hlkr Hyperliquid premiumPct
+        if (Double.isNaN(val) && !Double.isNaN(hlPrem)) {
+            val = Math.round(hlPrem * 100.0) / 100.0;
+        }
+
+        if (!Double.isNaN(val)) {
+            saveStock(editor, prefs, widgetKey, val, nowTs);
+        }
     }
 
     private static synchronized void saveStock(SharedPreferences.Editor editor, SharedPreferences prefs, String stockKey, double value, long nowTs) {
