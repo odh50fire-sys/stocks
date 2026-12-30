@@ -42,6 +42,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -61,6 +62,7 @@ public class StocksAppWidget extends AppWidgetProvider {
     private static final String PREF_CACHE_PREFIX = "cache_stock_";
     private static final String PREF_HISTORY_PREFIX = "history_stock_";
     private static final long MAX_HISTORY_MS = 24 * 60 * 60 * 1000L; // 24 Hours
+    private static final long HISTORY_BUCKET_MS = 5 * 60 * 1000L; // 5-Minute Time Buckets (max 288 pts/24h)
     private static final String BACKUP_FILE_NAME = "stocks_24h_history_backup.json";
 
     // 8-thread pool for ultra-fast parallel network fetching (completes in ~0.5s)
@@ -289,7 +291,7 @@ public class StocksAppWidget extends AppWidgetProvider {
         views.setTextViewText(textId, text);
         views.setTextColor(textId, color);
 
-        double[] history = getHistory(prefs, stockKey, chg);
+        HistorySeries history = getHistorySeries(prefs, stockKey, chg, System.currentTimeMillis());
         Bitmap chartBitmap = createSparklineBitmap(history, chg >= 0);
         views.setImageViewBitmap(chartId, chartBitmap);
     }
@@ -343,6 +345,11 @@ public class StocksAppWidget extends AppWidgetProvider {
                 final double[] dSpxHolder = new double[]{ Double.NaN };
                 final double[] dWtiHolder = new double[]{ Double.NaN };
 
+                final String[] nqJsonHolder = new String[1];
+                final String[] esJsonHolder = new String[1];
+                final String[] clJsonHolder = new String[1];
+                final String[] ewyJsonHolder = new String[1];
+
                 final boolean krRegularNow = !isWeekend && isKrRegularSession();
                 // Tasks: (isWeekend ? 3 : 4) index tasks + 4 common tasks (snapshot, binance, anchor, yasunPrices) + (krRegularNow ? 1 : 0)
                 int taskCount = (isWeekend ? 3 : 4) + 4 + (krRegularNow ? 1 : 0);
@@ -382,7 +389,8 @@ public class StocksAppWidget extends AppWidgetProvider {
                             }
                             if (Double.isNaN(val)) {
                                 String ewyJson = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/EWY?interval=15m&range=1d&_t=" + nowTs);
-                                val = parseYahooChangeAndSeed(ewyJson, "kmngt", prefs, editor, nowTs);
+                                ewyJsonHolder[0] = ewyJson;
+                                val = parseYahooCurrentChange(ewyJson);
                             }
                             wKospiHolder[0] = val;
                         } catch (Exception ignored) {}
@@ -464,7 +472,8 @@ public class StocksAppWidget extends AppWidgetProvider {
                             }
                             if (Double.isNaN(val)) {
                                 String ewyJson = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/EWY?interval=15m&range=1d&_t=" + nowTs);
-                                val = parseYahooChangeAndSeed(ewyJson, "kmngt", prefs, editor, nowTs);
+                                ewyJsonHolder[0] = ewyJson;
+                                val = parseYahooCurrentChange(ewyJson);
                             }
                             if (Double.isNaN(val)) {
                                 String igHtml = fetchHttp("https://www.ig.com/en/indices/markets-indices/south-korea-200?_t=" + nowTs);
@@ -484,11 +493,12 @@ public class StocksAppWidget extends AppWidgetProvider {
                         finally { latch.countDown(); }
                     });
 
-                    // Task D2: 나스닥 100 선물 (NQ=F) - with 24H 15m candle seeding
+                    // Task D2: 나스닥 100 선물 (NQ=F)
                     networkPool.execute(() -> {
                         try {
                             String nqJson = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?interval=15m&range=1d&_t=" + nowTs);
-                            double val = parseYahooChangeAndSeed(nqJson, "ndx", prefs, editor, nowTs);
+                            nqJsonHolder[0] = nqJson;
+                            double val = parseYahooCurrentChange(nqJson);
                             if (Double.isNaN(val)) {
                                 String marketHtml = fetchHttp("https://hlkr.co.kr/market?_t=" + nowTs);
                                 val = parseMarketChange(marketHtml, "nasdaq");
@@ -498,11 +508,12 @@ public class StocksAppWidget extends AppWidgetProvider {
                         finally { latch.countDown(); }
                     });
 
-                    // Task D3: S&P 500 선물 (ES=F) - with 24H 15m candle seeding
+                    // Task D3: S&P 500 선물 (ES=F)
                     networkPool.execute(() -> {
                         try {
                             String esJson = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/ES=F?interval=15m&range=1d&_t=" + nowTs);
-                            double val = parseYahooChangeAndSeed(esJson, "spx", prefs, editor, nowTs);
+                            esJsonHolder[0] = esJson;
+                            double val = parseYahooCurrentChange(esJson);
                             if (Double.isNaN(val)) {
                                 String marketHtml = fetchHttp("https://hlkr.co.kr/market?_t=" + nowTs);
                                 val = parseMarketChange(marketHtml, "sp500");
@@ -512,11 +523,12 @@ public class StocksAppWidget extends AppWidgetProvider {
                         finally { latch.countDown(); }
                     });
 
-                    // Task D4: WTI 원유 선물 (CL=F) - with 24H 15m candle seeding
+                    // Task D4: WTI 원유 선물 (CL=F)
                     networkPool.execute(() -> {
                         try {
                             String clJson = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/CL=F?interval=15m&range=1d&_t=" + nowTs);
-                            double val = parseYahooChangeAndSeed(clJson, "wti", prefs, editor, nowTs);
+                            clJsonHolder[0] = clJson;
+                            double val = parseYahooCurrentChange(clJson);
                             if (Double.isNaN(val)) {
                                 String macroJson = fetchHttp("https://hlkr.co.kr/api/dash-macro?_t=" + nowTs);
                                 val = parseMacroChange(macroJson, "wti");
@@ -595,27 +607,36 @@ public class StocksAppWidget extends AppWidgetProvider {
                 // Wait up to 5 seconds for all parallel network calls to complete
                 latch.await(5000, TimeUnit.MILLISECONDS);
 
-                // Post-Latch 1: 지수 및 원자재 확정 + yasun.gg 백업 반영
+                // Post-Latch 1: 지수 및 원자재 확정 + yasun.gg 백업 + 빈 히스토리 자동 시딩
+                final Map<String, String> historyBuffer = new HashMap<>();
+                double finalKVal = Double.NaN;
+                double finalNVal = Double.NaN;
+                double finalSVal = Double.NaN;
+                double finalOVal = Double.NaN;
+
                 if (isWeekend) {
                     double kVal = !Double.isNaN(wKospiHolder[0]) ? wKospiHolder[0] : getMapDouble(yasunChgMap, "^KS200");
                     if (!Double.isNaN(kVal)) {
-                        saveStock(editor, prefs, "kmngt", kVal, nowTs);
-                        saveStock(editor, prefs, "w_kr200", kVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "kmngt", kVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "w_kr200", kVal, nowTs);
+                        finalKVal = kVal;
                     }
                     double tVal = !Double.isNaN(wTechHolder[0]) ? wTechHolder[0] : getMapDouble(yasunChgMap, "NAS100USDT");
-                    if (!Double.isNaN(tVal)) saveStock(editor, prefs, "w_tech", tVal, nowTs);
+                    if (!Double.isNaN(tVal)) saveStockAtomic(editor, prefs, historyBuffer, "w_tech", tVal, nowTs);
 
                     double nVal = !Double.isNaN(wNdqHolder[0]) ? wNdqHolder[0] : getMapDouble(yasunChgMap, "NAS100USDT");
                     if (Double.isNaN(nVal)) nVal = tVal;
                     if (!Double.isNaN(nVal)) {
-                        saveStock(editor, prefs, "w_nq100", nVal, nowTs);
-                        saveStock(editor, prefs, "ndx", nVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "w_nq100", nVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "ndx", nVal, nowTs);
+                        finalNVal = nVal;
                     }
 
                     double oVal = !Double.isNaN(wOilHolder[0]) ? wOilHolder[0] : getMapDouble(yasunChgMap, "CLUSD");
                     if (!Double.isNaN(oVal)) {
-                        saveStock(editor, prefs, "w_oil", oVal, nowTs);
-                        saveStock(editor, prefs, "wti", oVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "w_oil", oVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "wti", oVal, nowTs);
+                        finalOVal = oVal;
                     }
                 } else {
                     double kVal = dKospiActiveHolder[0];
@@ -625,23 +646,42 @@ public class StocksAppWidget extends AppWidgetProvider {
                     if (Double.isNaN(kVal)) kVal = dKospiFallbackHolder[0];
                     if (Double.isNaN(kVal)) kVal = getMapDouble(yasunChgMap, "^KS200");
                     if (!Double.isNaN(kVal)) {
-                        saveStock(editor, prefs, "kmngt", kVal, nowTs);
-                        saveStock(editor, prefs, "w_kr200", kVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "kmngt", kVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "w_kr200", kVal, nowTs);
+                        finalKVal = kVal;
                     }
 
                     double nVal = !Double.isNaN(dNdqHolder[0]) ? dNdqHolder[0] : getMapDouble(yasunChgMap, "NAS100USDT");
                     if (!Double.isNaN(nVal)) {
-                        saveStock(editor, prefs, "ndx", nVal, nowTs);
-                        saveStock(editor, prefs, "w_nq100", nVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "ndx", nVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "w_nq100", nVal, nowTs);
+                        finalNVal = nVal;
                     }
 
-                    if (!Double.isNaN(dSpxHolder[0])) saveStock(editor, prefs, "spx", dSpxHolder[0], nowTs);
+                    if (!Double.isNaN(dSpxHolder[0])) {
+                        saveStockAtomic(editor, prefs, historyBuffer, "spx", dSpxHolder[0], nowTs);
+                        finalSVal = dSpxHolder[0];
+                    }
 
                     double oVal = !Double.isNaN(dWtiHolder[0]) ? dWtiHolder[0] : getMapDouble(yasunChgMap, "CLUSD");
                     if (!Double.isNaN(oVal)) {
-                        saveStock(editor, prefs, "wti", oVal, nowTs);
-                        saveStock(editor, prefs, "w_oil", oVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "wti", oVal, nowTs);
+                        saveStockAtomic(editor, prefs, historyBuffer, "w_oil", oVal, nowTs);
+                        finalOVal = oVal;
                     }
+                }
+
+                // Backfill index histories from Yahoo 15m candles if sparse (<12 buckets or <4h span)
+                if (nqJsonHolder[0] != null) {
+                    backfillFromYahoo(editor, prefs, historyBuffer, "ndx", nqJsonHolder[0], nowTs, Double.NaN);
+                    backfillFromYahoo(editor, prefs, historyBuffer, "w_nq100", nqJsonHolder[0], nowTs, Double.NaN);
+                }
+                if (esJsonHolder[0] != null) {
+                    backfillFromYahoo(editor, prefs, historyBuffer, "spx", esJsonHolder[0], nowTs, Double.NaN);
+                }
+                if (clJsonHolder[0] != null) {
+                    backfillFromYahoo(editor, prefs, historyBuffer, "wti", clJsonHolder[0], nowTs, Double.NaN);
+                    backfillFromYahoo(editor, prefs, historyBuffer, "w_oil", clJsonHolder[0], nowTs, Double.NaN);
                 }
 
                 // Post-Latch 2: 개별 주식 8종목 통합 산출 (KR 3종목: 현물/NXT -> Binance*환율*Anchor -> hlkr 백업, US 5종목: Binance*환율 -> hlkr 백업)
@@ -670,17 +710,60 @@ public class StocksAppWidget extends AppWidgetProvider {
                     } catch (Exception ignored) {}
                 }
 
-                // 국내 3종목 (SK하이닉스, 삼성전자, 삼성전기)
-                processDomesticStock(editor, prefs, "skhx", "SKHX", "000660", "SKHYNIXUSDT", snapAssetMap.get("SKHX"), fxRateHolder[0], binanceMap, yasunAnchorMap, naverKrChgMap, nowTs);
-                processDomesticStock(editor, prefs, "smsn", "SMSN", "005930", "SAMSUNGUSDT", snapAssetMap.get("SMSN"), fxRateHolder[0], binanceMap, yasunAnchorMap, naverKrChgMap, nowTs);
-                processDomesticStock(editor, prefs, "sem", "SAMSUNGEM", "009150", "SAMSUNGEMUSDT", snapAssetMap.get("SAMSUNGEM"), fxRateHolder[0], binanceMap, yasunAnchorMap, naverKrChgMap, nowTs);
+                // 국내 3종목 + 미국 5종목 처리 & 빈 히스토리 시딩 대상 수집
+                final Map<String, Double> backfillRefKrw = new HashMap<>();
+                final Map<String, String> backfillBnSyms = new HashMap<>();
 
-                // 미국 5종목 (MU, PLTR, NVDA, META, TSLA)
-                processUsStock(editor, prefs, "mu", "MU", "MUUSDT", snapAssetMap.get("MU"), fxRateHolder[0], binanceMap, nowTs);
-                processUsStock(editor, prefs, "pltr", "PLTR", "PLTRUSDT", snapAssetMap.get("PLTR"), fxRateHolder[0], binanceMap, nowTs);
-                processUsStock(editor, prefs, "nvda", "NVDA", "NVDAUSDT", snapAssetMap.get("NVDA"), fxRateHolder[0], binanceMap, nowTs);
-                processUsStock(editor, prefs, "meta", "META", "METAUSDT", snapAssetMap.get("META"), fxRateHolder[0], binanceMap, nowTs);
-                processUsStock(editor, prefs, "tsla", "TSLA", "TSLAUSDT", snapAssetMap.get("TSLA"), fxRateHolder[0], binanceMap, nowTs);
+                processDomesticStock(editor, prefs, historyBuffer, "skhx", "SKHX", "000660", "SKHYNIXUSDT", snapAssetMap.get("SKHX"), fxRateHolder[0], binanceMap, yasunAnchorMap, naverKrChgMap, nowTs, backfillRefKrw, backfillBnSyms);
+                processDomesticStock(editor, prefs, historyBuffer, "smsn", "SMSN", "005930", "SAMSUNGUSDT", snapAssetMap.get("SMSN"), fxRateHolder[0], binanceMap, yasunAnchorMap, naverKrChgMap, nowTs, backfillRefKrw, backfillBnSyms);
+                processDomesticStock(editor, prefs, historyBuffer, "sem", "SAMSUNGEM", "009150", "SAMSUNGEMUSDT", snapAssetMap.get("SAMSUNGEM"), fxRateHolder[0], binanceMap, yasunAnchorMap, naverKrChgMap, nowTs, backfillRefKrw, backfillBnSyms);
+
+                processUsStock(editor, prefs, historyBuffer, "mu", "MU", "MUUSDT", snapAssetMap.get("MU"), fxRateHolder[0], binanceMap, nowTs, backfillRefKrw, backfillBnSyms);
+                processUsStock(editor, prefs, historyBuffer, "pltr", "PLTR", "PLTRUSDT", snapAssetMap.get("PLTR"), fxRateHolder[0], binanceMap, nowTs, backfillRefKrw, backfillBnSyms);
+                processUsStock(editor, prefs, historyBuffer, "nvda", "NVDA", "NVDAUSDT", snapAssetMap.get("NVDA"), fxRateHolder[0], binanceMap, nowTs, backfillRefKrw, backfillBnSyms);
+                processUsStock(editor, prefs, historyBuffer, "meta", "META", "METAUSDT", snapAssetMap.get("META"), fxRateHolder[0], binanceMap, nowTs, backfillRefKrw, backfillBnSyms);
+                processUsStock(editor, prefs, historyBuffer, "tsla", "TSLA", "TSLAUSDT", snapAssetMap.get("TSLA"), fxRateHolder[0], binanceMap, nowTs, backfillRefKrw, backfillBnSyms);
+
+                // Post-Latch 3: 히스토리가 비어있거나 4시간 미만인 종목만 과거 24시간 15분봉 백필 실행 (평상시 네트워크 0회 호출)
+                boolean needKospiBackfill = needsHistoryBackfill(prefs, historyBuffer, "kmngt", nowTs);
+                if (!backfillBnSyms.isEmpty() || needKospiBackfill) {
+                    int bfCount = backfillBnSyms.size() + (needKospiBackfill && ewyJsonHolder[0] == null ? 1 : 0);
+                    if (bfCount > 0) {
+                        CountDownLatch bfLatch = new CountDownLatch(bfCount);
+                        final Map<String, String> klineJsonMap = new ConcurrentHashMap<>();
+                        for (Map.Entry<String, String> entry : backfillBnSyms.entrySet()) {
+                            final String wKey = entry.getKey();
+                            final String bnSym = entry.getValue();
+                            networkPool.execute(() -> {
+                                try {
+                                    String kJson = fetchHttp("https://fapi.binance.com/fapi/v1/klines?symbol=" + bnSym + "&interval=15m&limit=96&_t=" + nowTs);
+                                    if (kJson != null) klineJsonMap.put(wKey, kJson);
+                                } catch (Exception ignored) {}
+                                finally { bfLatch.countDown(); }
+                            });
+                        }
+                        if (needKospiBackfill && ewyJsonHolder[0] == null) {
+                            networkPool.execute(() -> {
+                                try {
+                                    ewyJsonHolder[0] = fetchHttp("https://query1.finance.yahoo.com/v8/finance/chart/EWY?interval=15m&range=1d&_t=" + nowTs);
+                                } catch (Exception ignored) {}
+                                finally { bfLatch.countDown(); }
+                            });
+                        }
+                        bfLatch.await(3000, TimeUnit.MILLISECONDS);
+                        for (Map.Entry<String, String> entry : klineJsonMap.entrySet()) {
+                            String wKey = entry.getKey();
+                            Double effBase = backfillRefKrw.get(wKey);
+                            if (effBase != null && effBase > 0) {
+                                backfillFromBinanceKlines(editor, prefs, historyBuffer, wKey, entry.getValue(), fxRateHolder[0], effBase, nowTs);
+                            }
+                        }
+                    }
+                    if (needKospiBackfill && ewyJsonHolder[0] != null) {
+                        backfillFromYahoo(editor, prefs, historyBuffer, "kmngt", ewyJsonHolder[0], nowTs, finalKVal);
+                        backfillFromYahoo(editor, prefs, historyBuffer, "w_kr200", ewyJsonHolder[0], nowTs, finalKVal);
+                    }
+                }
 
                 // Commit updated cache
                 String timeStr = new SimpleDateFormat("HH:mm", Locale.KOREA).format(new Date());
@@ -813,6 +896,7 @@ public class StocksAppWidget extends AppWidgetProvider {
     private static void processDomesticStock(
             SharedPreferences.Editor editor,
             SharedPreferences prefs,
+            Map<String, String> historyBuffer,
             String widgetKey,
             String hlSym,
             String krxCode,
@@ -822,7 +906,9 @@ public class StocksAppWidget extends AppWidgetProvider {
             Map<String, Double> binanceMap,
             Map<String, Double> yasunAnchorMap,
             Map<String, Double> naverKrChgMap,
-            long nowTs) {
+            long nowTs,
+            Map<String, Double> backfillRefKrw,
+            Map<String, String> backfillBnSyms) {
         double krxClose = Double.NaN;
         double nxtPrice = Double.NaN;
         String nxtStatus = "";
@@ -855,6 +941,8 @@ public class StocksAppWidget extends AppWidgetProvider {
         if (!Double.isNaN(anchor)) {
             editor.putFloat(PREF_CACHE_PREFIX + "anchor_" + krxCode, (float) anchor);
         }
+        double useAnchor = !Double.isNaN(anchor) ? anchor : prefs.getFloat(PREF_CACHE_PREFIX + "anchor_" + krxCode, 1.0f);
+        if (useAnchor < 0.95 || useAnchor > 1.05) useAnchor = 1.0;
 
         double val = Double.NaN;
 
@@ -864,6 +952,7 @@ public class StocksAppWidget extends AppWidgetProvider {
             if (!Double.isNaN(bnUsd) && bnUsd > 0 && fxRate > 0) {
                 double selfAnchor = nxtPrice / (bnUsd * fxRate);
                 if (selfAnchor >= 0.95 && selfAnchor <= 1.05) {
+                    useAnchor = selfAnchor;
                     editor.putFloat(PREF_CACHE_PREFIX + "anchor_" + krxCode, (float) selfAnchor);
                 }
             }
@@ -877,8 +966,6 @@ public class StocksAppWidget extends AppWidgetProvider {
 
         // 3순위 (야간 20:00~08:00 및 주말 24시간): Binance 선물(고유동성) * 네이버 환율 * Anchor 보정계수
         if (Double.isNaN(val) && !Double.isNaN(bnUsd) && bnUsd > 0 && fxRate > 0 && !Double.isNaN(baselineKrw) && baselineKrw > 0) {
-            double useAnchor = !Double.isNaN(anchor) ? anchor : prefs.getFloat(PREF_CACHE_PREFIX + "anchor_" + krxCode, 1.0f);
-            if (useAnchor < 0.95 || useAnchor > 1.05) useAnchor = 1.0;
             double estKrw = bnUsd * fxRate * useAnchor;
             val = Math.round(((estKrw - baselineKrw) / baselineKrw) * 10000.0) / 100.0;
         }
@@ -893,20 +980,28 @@ public class StocksAppWidget extends AppWidgetProvider {
         }
 
         if (!Double.isNaN(val)) {
-            saveStock(editor, prefs, widgetKey, val, nowTs);
+            saveStockAtomic(editor, prefs, historyBuffer, widgetKey, val, nowTs);
+        }
+
+        if (!Double.isNaN(baselineKrw) && baselineKrw > 0 && fxRate > 0 && needsHistoryBackfill(prefs, historyBuffer, widgetKey, nowTs)) {
+            backfillRefKrw.put(widgetKey, baselineKrw / useAnchor);
+            backfillBnSyms.put(widgetKey, bnSym);
         }
     }
 
     private static void processUsStock(
             SharedPreferences.Editor editor,
             SharedPreferences prefs,
+            Map<String, String> historyBuffer,
             String widgetKey,
             String hlSym,
             String bnSym,
             JSONObject snapItem,
             double fxRate,
             Map<String, Double> binanceMap,
-            long nowTs) {
+            long nowTs,
+            Map<String, Double> backfillRefKrw,
+            Map<String, String> backfillBnSyms) {
         double refPriceKrw = snapItem != null ? snapItem.optDouble("refPriceKrw", Double.NaN) : Double.NaN;
         double hlPrem = snapItem != null ? snapItem.optDouble("premiumPct", Double.NaN) : Double.NaN;
 
@@ -932,20 +1027,72 @@ public class StocksAppWidget extends AppWidgetProvider {
         }
 
         if (!Double.isNaN(val)) {
-            saveStock(editor, prefs, widgetKey, val, nowTs);
+            saveStockAtomic(editor, prefs, historyBuffer, widgetKey, val, nowTs);
+        }
+
+        if (!Double.isNaN(refPriceKrw) && refPriceKrw > 0 && fxRate > 0 && needsHistoryBackfill(prefs, historyBuffer, widgetKey, nowTs)) {
+            backfillRefKrw.put(widgetKey, refPriceKrw);
+            backfillBnSyms.put(widgetKey, bnSym);
         }
     }
 
-    private static synchronized void saveStock(SharedPreferences.Editor editor, SharedPreferences prefs, String stockKey, double value, long nowTs) {
-        editor.putFloat(PREF_CACHE_PREFIX + stockKey, (float) value);
-        recordHistory(prefs, stockKey, value, nowTs);
+    private static TreeMap<Long, Double> loadHistoryTree(SharedPreferences prefs, Map<String, String> historyBuffer, String key, long nowTs) {
+        TreeMap<Long, Double> tree = new TreeMap<>();
+        String histKey = PREF_HISTORY_PREFIX + key;
+        String raw = (historyBuffer != null && historyBuffer.containsKey(key))
+                ? historyBuffer.get(key)
+                : prefs.getString(histKey, "");
+        if (raw == null || raw.isEmpty()) return tree;
+
+        String[] tokens = raw.split(";");
+        for (String t : tokens) {
+            String[] parts = t.split(":");
+            if (parts.length == 2) {
+                try {
+                    long pts = Long.parseLong(parts[0]);
+                    if (pts > 0 && nowTs - pts < MAX_HISTORY_MS) {
+                        double pval = Double.parseDouble(parts[1]);
+                        if (!Double.isNaN(pval)) {
+                            long bucketTs = (pts / HISTORY_BUCKET_MS) * HISTORY_BUCKET_MS;
+                            tree.put(bucketTs, pval);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+        return tree;
     }
 
-    /**
-     * Parses Yahoo Chart JSON, extracts latest change %, and if history is empty,
-     * seeds past 24 hours (15m intervals) from quote closes so charts appear instantly!
-     */
-    private static double parseYahooChangeAndSeed(String json, String stockKey, SharedPreferences prefs, SharedPreferences.Editor editor, long nowTs) {
+    private static void storeHistoryTree(SharedPreferences.Editor editor, Map<String, String> historyBuffer, String key, TreeMap<Long, Double> tree) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<Long, Double> entry : tree.entrySet()) {
+            if (sb.length() > 0) sb.append(";");
+            sb.append(entry.getKey()).append(":").append(String.format(Locale.US, "%.2f", entry.getValue()));
+        }
+        String serialized = sb.toString();
+        if (historyBuffer != null) historyBuffer.put(key, serialized);
+        editor.putString(PREF_HISTORY_PREFIX + key, serialized);
+    }
+
+    private static boolean needsHistoryBackfill(SharedPreferences prefs, Map<String, String> historyBuffer, String key, long nowTs) {
+        TreeMap<Long, Double> tree = loadHistoryTree(prefs, historyBuffer, key, nowTs);
+        if (tree.size() < 12) return true;
+        long span = tree.lastKey() - tree.firstKey();
+        return span < 4 * 60 * 60 * 1000L;
+    }
+
+    private static void saveStockAtomic(SharedPreferences.Editor editor, SharedPreferences prefs, Map<String, String> historyBuffer, String stockKey, double value, long nowTs) {
+        if (Double.isNaN(value)) return;
+        double rounded = Math.round(value * 100.0) / 100.0;
+        editor.putFloat(PREF_CACHE_PREFIX + stockKey, (float) rounded);
+
+        TreeMap<Long, Double> tree = loadHistoryTree(prefs, historyBuffer, stockKey, nowTs);
+        long bucketTs = (nowTs / HISTORY_BUCKET_MS) * HISTORY_BUCKET_MS;
+        tree.put(bucketTs, rounded);
+        storeHistoryTree(editor, historyBuffer, stockKey, tree);
+    }
+
+    private static double parseYahooCurrentChange(String json) {
         if (json == null) return Double.NaN;
         try {
             JSONObject obj = new JSONObject(json);
@@ -953,55 +1100,119 @@ public class StocksAppWidget extends AppWidgetProvider {
             if (chart != null) {
                 JSONArray resArr = chart.optJSONArray("result");
                 if (resArr != null && resArr.length() > 0) {
-                    JSONObject res = resArr.getJSONObject(0);
-                    JSONObject meta = res.optJSONObject("meta");
+                    JSONObject meta = resArr.getJSONObject(0).optJSONObject("meta");
                     if (meta != null) {
                         double price = meta.optDouble("regularMarketPrice", Double.NaN);
                         double prevClose = meta.optDouble("chartPreviousClose", meta.optDouble("previousClose", Double.NaN));
-                        double currentChange = Double.NaN;
                         if (!Double.isNaN(price) && !Double.isNaN(prevClose) && prevClose > 0) {
-                            currentChange = Math.round(((price - prevClose) / prevClose) * 10000.0) / 100.0;
+                            return Math.round(((price - prevClose) / prevClose) * 10000.0) / 100.0;
                         }
-
-                        // Seed past 24h history from 15m candle closes if history has fewer than 5 points
-                        String histKey = PREF_HISTORY_PREFIX + stockKey;
-                        String currentHist = prefs.getString(histKey, "");
-                        if (currentHist.isEmpty() || currentHist.split(";").length < 5) {
-                            JSONArray timestamps = res.optJSONArray("timestamp");
-                            JSONObject indicators = res.optJSONObject("indicators");
-                            if (timestamps != null && indicators != null && !Double.isNaN(prevClose) && prevClose > 0) {
-                                JSONArray quoteArr = indicators.optJSONArray("quote");
-                                if (quoteArr != null && quoteArr.length() > 0) {
-                                    JSONArray closeArr = quoteArr.getJSONObject(0).optJSONArray("close");
-                                    if (closeArr != null && closeArr.length() == timestamps.length()) {
-                                        StringBuilder sb = new StringBuilder();
-                                        for (int i = 0; i < timestamps.length(); i++) {
-                                            double cPx = closeArr.optDouble(i, Double.NaN);
-                                            long tSec = timestamps.optLong(i, 0);
-                                            if (!Double.isNaN(cPx) && tSec > 0) {
-                                                long tMs = tSec * 1000L;
-                                                if (nowTs - tMs < MAX_HISTORY_MS) {
-                                                    double cPct = Math.round(((cPx - prevClose) / prevClose) * 10000.0) / 100.0;
-                                                    if (sb.length() > 0) sb.append(";");
-                                                    sb.append(tMs).append(":").append(String.format(Locale.US, "%.2f", cPct));
-                                                }
-                                            }
-                                        }
-                                        if (sb.length() > 0) {
-                                            editor.putString(histKey, sb.toString());
-                                            prefs.edit().putString(histKey, sb.toString()).apply();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        return currentChange;
                     }
                 }
             }
         } catch (Exception ignored) {}
         return Double.NaN;
+    }
+
+    private static void backfillFromYahoo(
+            SharedPreferences.Editor editor,
+            SharedPreferences prefs,
+            Map<String, String> historyBuffer,
+            String stockKey,
+            String json,
+            long nowTs,
+            double anchorTargetPct) {
+        if (json == null || !needsHistoryBackfill(prefs, historyBuffer, stockKey, nowTs)) return;
+        try {
+            JSONObject obj = new JSONObject(json);
+            JSONObject chart = obj.optJSONObject("chart");
+            if (chart == null) return;
+            JSONArray resArr = chart.optJSONArray("result");
+            if (resArr == null || resArr.length() == 0) return;
+
+            JSONObject res = resArr.getJSONObject(0);
+            JSONObject meta = res.optJSONObject("meta");
+            if (meta == null) return;
+
+            double prevClose = meta.optDouble("chartPreviousClose", meta.optDouble("previousClose", Double.NaN));
+            if (Double.isNaN(prevClose) || prevClose <= 0) return;
+
+            JSONArray timestamps = res.optJSONArray("timestamp");
+            JSONObject indicators = res.optJSONObject("indicators");
+            if (timestamps == null || indicators == null) return;
+            JSONArray quoteArr = indicators.optJSONArray("quote");
+            if (quoteArr == null || quoteArr.length() == 0) return;
+            JSONArray closeArr = quoteArr.getJSONObject(0).optJSONArray("close");
+            if (closeArr == null || closeArr.length() != timestamps.length()) return;
+
+            double offset = 0.0;
+            if (!Double.isNaN(anchorTargetPct)) {
+                double yahooLatest = parseYahooCurrentChange(json);
+                if (!Double.isNaN(yahooLatest)) {
+                    offset = anchorTargetPct - yahooLatest;
+                }
+            }
+
+            TreeMap<Long, Double> tree = loadHistoryTree(prefs, historyBuffer, stockKey, nowTs);
+            long oldestExisting = tree.isEmpty() ? Long.MAX_VALUE : tree.firstKey();
+            boolean changed = false;
+
+            for (int i = 0; i < timestamps.length(); i++) {
+                double cPx = closeArr.optDouble(i, Double.NaN);
+                long tSec = timestamps.optLong(i, 0);
+                if (!Double.isNaN(cPx) && tSec > 0) {
+                    long tMs = tSec * 1000L;
+                    long bucketTs = (tMs / HISTORY_BUCKET_MS) * HISTORY_BUCKET_MS;
+                    if (nowTs - bucketTs < MAX_HISTORY_MS && bucketTs < oldestExisting && !tree.containsKey(bucketTs)) {
+                        double cPct = Math.round((((cPx - prevClose) / prevClose) * 100.0 + offset) * 100.0) / 100.0;
+                        tree.put(bucketTs, cPct);
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                storeHistoryTree(editor, historyBuffer, stockKey, tree);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static void backfillFromBinanceKlines(
+            SharedPreferences.Editor editor,
+            SharedPreferences prefs,
+            Map<String, String> historyBuffer,
+            String stockKey,
+            String klineJson,
+            double fxRate,
+            double effectiveBaseKrw,
+            long nowTs) {
+        if (klineJson == null || fxRate <= 0 || effectiveBaseKrw <= 0) return;
+        try {
+            JSONArray arr = new JSONArray(klineJson);
+            if (arr.length() == 0) return;
+
+            TreeMap<Long, Double> tree = loadHistoryTree(prefs, historyBuffer, stockKey, nowTs);
+            long oldestExisting = tree.isEmpty() ? Long.MAX_VALUE : tree.firstKey();
+            boolean changed = false;
+
+            for (int i = 0; i < arr.length(); i++) {
+                JSONArray k = arr.getJSONArray(i);
+                long openTime = k.optLong(0, 0);
+                String closeStr = k.optString(4, "");
+                if (openTime > 0 && !closeStr.isEmpty()) {
+                    double closeUsd = Double.parseDouble(closeStr);
+                    long bucketTs = (openTime / HISTORY_BUCKET_MS) * HISTORY_BUCKET_MS;
+                    if (closeUsd > 0 && nowTs - bucketTs < MAX_HISTORY_MS && bucketTs < oldestExisting && !tree.containsKey(bucketTs)) {
+                        double estKrw = closeUsd * fxRate;
+                        double pct = Math.round(((estKrw - effectiveBaseKrw) / effectiveBaseKrw) * 10000.0) / 100.0;
+                        tree.put(bucketTs, pct);
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                storeHistoryTree(editor, historyBuffer, stockKey, tree);
+            }
+        } catch (Exception ignored) {}
     }
 
     private static double parseMarketChange(String html, String key) {
@@ -1048,73 +1259,57 @@ public class StocksAppWidget extends AppWidgetProvider {
         return Double.NaN;
     }
 
-    // 24H Local History Ring Buffer
-    private static synchronized void recordHistory(SharedPreferences prefs, String key, double value, long nowTs) {
-        if (Double.isNaN(value)) return;
-
-        String histKey = PREF_HISTORY_PREFIX + key;
-        String raw = prefs.getString(histKey, "");
-        StringBuilder sb = new StringBuilder();
-
-        if (!raw.isEmpty()) {
-            String[] tokens = raw.split(";");
-            for (String t : tokens) {
-                String[] parts = t.split(":");
-                if (parts.length == 2) {
-                    try {
-                        long pts = Long.parseLong(parts[0]);
-                        if (nowTs - pts < MAX_HISTORY_MS) {
-                            if (sb.length() > 0) sb.append(";");
-                            sb.append(t);
-                        }
-                    } catch (Exception ignored) {}
-                }
-            }
+    private static class HistorySeries {
+        final long[] ts;
+        final double[] vals;
+        HistorySeries(long[] ts, double[] vals) {
+            this.ts = ts;
+            this.vals = vals;
         }
-
-        if (sb.length() > 0) sb.append(";");
-        sb.append(nowTs).append(":").append(String.format(Locale.US, "%.2f", value));
-
-        prefs.edit().putString(histKey, sb.toString()).apply();
     }
 
-    private static double[] getHistory(SharedPreferences prefs, String key, double fallbackVal) {
-        String histKey = PREF_HISTORY_PREFIX + key;
-        String raw = prefs.getString(histKey, "");
-        if (raw.isEmpty()) {
-            return new double[]{ fallbackVal, fallbackVal };
+    private static HistorySeries getHistorySeries(SharedPreferences prefs, String key, double fallbackVal, long nowTs) {
+        TreeMap<Long, Double> tree = loadHistoryTree(prefs, null, key, nowTs);
+        if (tree.isEmpty()) {
+            return new HistorySeries(
+                    new long[]{ nowTs - HISTORY_BUCKET_MS, nowTs },
+                    new double[]{ fallbackVal, fallbackVal }
+            );
         }
-        String[] tokens = raw.split(";");
-        List<Double> list = new ArrayList<>();
-        for (String t : tokens) {
-            String[] parts = t.split(":");
-            if (parts.length == 2) {
-                try {
-                    list.add(Double.parseDouble(parts[1]));
-                } catch (Exception ignored) {}
-            }
+        if (tree.size() == 1) {
+            long onlyTs = tree.firstKey();
+            double onlyVal = tree.get(onlyTs);
+            return new HistorySeries(
+                    new long[]{ onlyTs - HISTORY_BUCKET_MS, onlyTs },
+                    new double[]{ onlyVal, onlyVal }
+            );
         }
-        if (list.isEmpty()) {
-            return new double[]{ fallbackVal, fallbackVal };
+        int n = tree.size();
+        long[] tsArr = new long[n];
+        double[] valArr = new double[n];
+        int idx = 0;
+        for (Map.Entry<Long, Double> e : tree.entrySet()) {
+            tsArr[idx] = e.getKey();
+            valArr[idx] = e.getValue();
+            idx++;
         }
-        if (list.size() == 1) {
-            return new double[]{ list.get(0), list.get(0) };
-        }
-        double[] arr = new double[list.size()];
-        for (int i = 0; i < list.size(); i++) arr[i] = list.get(i);
-        return arr;
+        return new HistorySeries(tsArr, valArr);
     }
 
-    // In-Memory Canvas Sparkline Generator (0.001s ultra-lightweight)
-    private static Bitmap createSparklineBitmap(double[] points, boolean isUp) {
+    // In-Memory Canvas Sparkline Generator (Time-Proportional X-axis, 0.001s ultra-lightweight)
+    private static Bitmap createSparklineBitmap(HistorySeries series, boolean isUp) {
         int width = 160;
         int height = 36;
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bitmap);
 
-        if (points == null || points.length < 2) {
+        if (series == null || series.vals == null || series.vals.length < 2) {
             return bitmap;
         }
+
+        double[] points = series.vals;
+        long[] ts = series.ts;
+        int count = points.length;
 
         double min = points[0];
         double max = points[0];
@@ -1124,11 +1319,16 @@ public class StocksAppWidget extends AppWidgetProvider {
         }
 
         double range = max - min;
-        if (range < 0.2) {
-            min -= 0.1;
-            max += 0.1;
+        if (range < 0.08) {
+            double padY = (0.08 - range) / 2.0;
+            min -= padY;
+            max += padY;
             range = max - min;
         }
+
+        long minTs = ts[0];
+        long maxTs = ts[count - 1];
+        double timeSpan = (double) Math.max(maxTs - minTs, 1L);
 
         int lineColor = isUp ? Color.parseColor("#FF453A") : Color.parseColor("#0A84FF");
         int gradientTop = isUp ? Color.argb(90, 255, 69, 58) : Color.argb(90, 10, 132, 255);
@@ -1147,17 +1347,18 @@ public class StocksAppWidget extends AppWidgetProvider {
         fillPath.moveTo(firstX, height);
         fillPath.lineTo(firstX, firstY);
 
-        int count = points.length;
+        float prevX = firstX;
+        float prevY = firstY;
         for (int i = 1; i < count; i++) {
-            float x = padding + ((float) i / (count - 1)) * drawW;
+            float x = padding + (float) (((ts[i] - minTs) / timeSpan) * drawW);
             float y = (float) (height - padding - ((points[i] - min) / range * drawH));
-
-            float prevX = padding + ((float) (i - 1) / (count - 1)) * drawW;
-            float prevY = (float) (height - padding - ((points[i - 1] - min) / range * drawH));
             float midX = (prevX + x) / 2;
 
             linePath.cubicTo(midX, prevY, midX, y, x, y);
             fillPath.cubicTo(midX, prevY, midX, y, x, y);
+
+            prevX = x;
+            prevY = y;
         }
 
         float lastX = padding + drawW;

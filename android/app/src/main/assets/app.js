@@ -774,6 +774,18 @@ async function fetchAllIndicators() {
     ];
 
     try {
+      await backfillJsHistories(result, {
+        fxRate: currentFxRate,
+        snapMap: snapMap,
+        anchorMap: anchorMap,
+        nqJson: (!weekendMode && typeof nqRes !== 'undefined' && nqRes.status === 'fulfilled') ? nqRes.value : null,
+        esJson: (!weekendMode && typeof esRes !== 'undefined' && esRes.status === 'fulfilled') ? esRes.value : null,
+        clJson: (!weekendMode && typeof clRes !== 'undefined' && clRes.status === 'fulfilled') ? clRes.value : null,
+        ewyJson: (typeof ewyFbRes !== 'undefined' && ewyFbRes.status === 'fulfilled') ? ewyFbRes.value : null
+      });
+    } catch (e) {}
+
+    try {
       localStorage.setItem('STOCKS_CACHED_DATA', JSON.stringify(result));
     } catch (e) {}
 
@@ -863,35 +875,225 @@ function renderDashboard(items) {
   });
 }
 
-// Local 24H history storage helper in JS
-function recordJsHistory(key, val) {
+// Local 24H 5-Minute Time-Bucket History Helper in JS (prevents refresh flooding & preserves past points)
+const JS_HIST_BUCKET_MS = 5 * 60 * 1000;
+const JS_MAX_HIST_MS = 24 * 3600 * 1000;
+
+function loadJsHistoryBuckets(key, nowTs) {
+  const map = new Map();
   try {
     const raw = localStorage.getItem('hist_' + key) || '';
-    const now = Date.now();
-    const maxAge = 24 * 3600 * 1000;
-    const items = raw ? raw.split(';').map(t => {
+    if (!raw) return map;
+    raw.split(';').forEach(t => {
       const p = t.split(':');
-      return { t: Number(p[0]), v: Number(p[1]) };
-    }).filter(i => (now - i.t) < maxAge) : [];
-    items.push({ t: now, v: Number(val) });
-    localStorage.setItem('hist_' + key, items.map(i => `${i.t}:${i.v}`).join(';'));
-    return items.map(i => i.v);
+      if (p.length === 2) {
+        const pts = Number(p[0]);
+        const v = Number(p[1]);
+        if (pts > 0 && !isNaN(v) && (nowTs - pts) < JS_MAX_HIST_MS) {
+          const bTs = Math.floor(pts / JS_HIST_BUCKET_MS) * JS_HIST_BUCKET_MS;
+          map.set(bTs, v);
+        }
+      }
+    });
+  } catch (e) {}
+  return map;
+}
+
+function saveJsHistoryBuckets(key, map) {
+  try {
+    const sorted = Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
+    localStorage.setItem('hist_' + key, sorted.map(([t, v]) => `${t}:${Number(v).toFixed(2)}`).join(';'));
+    return sorted.map(([t, v]) => ({ t, v }));
   } catch (e) {
-    return [Number(val), Number(val)];
+    return [];
+  }
+}
+
+function needsJsBackfill(key, nowTs) {
+  const map = loadJsHistoryBuckets(key, nowTs);
+  if (map.size < 12) return true;
+  const keys = Array.from(map.keys()).sort((a, b) => a - b);
+  return (keys[keys.length - 1] - keys[0]) < 4 * 3600 * 1000;
+}
+
+function mergeJsBackfillPoints(key, points, nowTs) {
+  const map = loadJsHistoryBuckets(key, nowTs);
+  const keys = Array.from(map.keys()).sort((a, b) => a - b);
+  const oldest = keys.length > 0 ? keys[0] : Infinity;
+  let changed = false;
+  points.forEach(({ t, v }) => {
+    const bTs = Math.floor(t / JS_HIST_BUCKET_MS) * JS_HIST_BUCKET_MS;
+    if ((nowTs - bTs) < JS_MAX_HIST_MS && bTs < oldest && !map.has(bTs) && !isNaN(v)) {
+      map.set(bTs, Number(Number(v).toFixed(2)));
+      changed = true;
+    }
+  });
+  if (changed) saveJsHistoryBuckets(key, map);
+}
+
+function parseYahooCandlesForJs(jsonText, anchorTargetPct) {
+  const out = [];
+  if (!jsonText) return out;
+  try {
+    const data = JSON.parse(jsonText);
+    const res = data.chart && data.chart.result && data.chart.result[0];
+    if (!res || !res.meta) return out;
+    const prevClose = res.meta.chartPreviousClose || res.meta.previousClose;
+    const regPx = res.meta.regularMarketPrice;
+    const tsArr = res.timestamp;
+    const closeArr = res.indicators && res.indicators.quote && res.indicators.quote[0] && res.indicators.quote[0].close;
+    if (!prevClose || prevClose <= 0 || !Array.isArray(tsArr) || !Array.isArray(closeArr)) return out;
+
+    let offset = 0;
+    if (anchorTargetPct !== undefined && anchorTargetPct !== null && !isNaN(anchorTargetPct) && regPx > 0) {
+      const yPct = ((regPx - prevClose) / prevClose) * 100;
+      offset = anchorTargetPct - yPct;
+    }
+    for (let i = 0; i < tsArr.length; i++) {
+      const cPx = closeArr[i];
+      const tSec = tsArr[i];
+      if (cPx !== null && cPx !== undefined && !isNaN(cPx) && tSec > 0) {
+        out.push({ t: tSec * 1000, v: ((cPx - prevClose) / prevClose) * 100 + offset });
+      }
+    }
+  } catch (e) {}
+  return out;
+}
+
+async function backfillJsHistories(result, ctx) {
+  const nowTs = Date.now();
+  const byId = {};
+  result.forEach(it => { if (it && it.id) byId[it.id] = it; });
+
+  // First record current values cleanly into 5-min buckets
+  result.forEach(it => {
+    if (it && it.id && it.changePct !== undefined && !isNaN(Number(it.changePct))) {
+      recordJsHistory(it.id, it.changePct);
+    }
+  });
+
+  if (ctx.nqJson && byId['ndx'] && needsJsBackfill('ndx', nowTs)) {
+    mergeJsBackfillPoints('ndx', parseYahooCandlesForJs(ctx.nqJson), nowTs);
+  }
+  if (ctx.nqJson && byId['nasdaq'] && needsJsBackfill('nasdaq', nowTs)) {
+    mergeJsBackfillPoints('nasdaq', parseYahooCandlesForJs(ctx.nqJson), nowTs);
+  }
+  if (ctx.esJson && byId['sp500'] && needsJsBackfill('sp500', nowTs)) {
+    mergeJsBackfillPoints('sp500', parseYahooCandlesForJs(ctx.esJson), nowTs);
+  }
+  if (ctx.clJson && byId['wti'] && needsJsBackfill('wti', nowTs)) {
+    mergeJsBackfillPoints('wti', parseYahooCandlesForJs(ctx.clJson), nowTs);
+  }
+
+  const kospiItem = byId['kospi_ngt'] || byId['kr200'];
+  const tasks = [];
+  if (kospiItem && needsJsBackfill(kospiItem.id, nowTs)) {
+    if (ctx.ewyJson) {
+      mergeJsBackfillPoints(kospiItem.id, parseYahooCandlesForJs(ctx.ewyJson, kospiItem.changePct), nowTs);
+    } else {
+      tasks.push(
+        httpGet(`https://query1.finance.yahoo.com/v8/finance/chart/EWY?interval=15m&range=1d&_t=${nowTs}`)
+          .then(txt => { if (txt) mergeJsBackfillPoints(kospiItem.id, parseYahooCandlesForJs(txt, kospiItem.changePct), nowTs); })
+          .catch(() => {})
+      );
+    }
+  }
+
+  const bnSpecs = [
+    { id: 'skhx', hlSym: 'SKHX', krxCode: '000660', bnSym: 'SKHYNIXUSDT', isKr: true },
+    { id: 'smsn', hlSym: 'SMSN', krxCode: '005930', bnSym: 'SAMSUNGUSDT', isKr: true },
+    { id: 'samsungem', hlSym: 'SAMSUNGEM', krxCode: '009150', bnSym: 'SAMSUNGEMUSDT', isKr: true },
+    { id: 'mu', hlSym: 'MU', bnSym: 'MUUSDT', isKr: false },
+    { id: 'pltr', hlSym: 'PLTR', bnSym: 'PLTRUSDT', isKr: false },
+    { id: 'nvda', hlSym: 'NVDA', bnSym: 'NVDAUSDT', isKr: false },
+    { id: 'meta', hlSym: 'META', bnSym: 'METAUSDT', isKr: false },
+    { id: 'tsla', hlSym: 'TSLA', bnSym: 'TSLAUSDT', isKr: false }
+  ];
+
+  bnSpecs.forEach(sp => {
+    if (!byId[sp.id] || !needsJsBackfill(sp.id, nowTs)) return;
+    const snap = ctx.snapMap[sp.hlSym] || {};
+    let baseKrw = (sp.isKr && snap.krxClose > 0) ? snap.krxClose : snap.refPriceKrw;
+    if (!baseKrw || baseKrw <= 0) baseKrw = Number(localStorage.getItem('cached_ref_' + sp.hlSym)) || 0;
+    if (!baseKrw || baseKrw <= 0 || !ctx.fxRate) return;
+
+    let anchor = 1.0;
+    if (sp.isKr) {
+      const a = ctx.anchorMap[sp.krxCode] || Number(localStorage.getItem('anchor_' + sp.krxCode));
+      if (a >= 0.95 && a <= 1.05) anchor = a;
+    }
+    const effBase = baseKrw / anchor;
+
+    tasks.push(
+      httpGet(`https://fapi.binance.com/fapi/v1/klines?symbol=${sp.bnSym}&interval=15m&limit=96&_t=${nowTs}`)
+        .then(txt => {
+          if (!txt) return;
+          const arr = JSON.parse(txt);
+          if (!Array.isArray(arr)) return;
+          const pts = [];
+          arr.forEach(k => {
+            const tMs = Number(k[0]);
+            const cUsd = Number(k[4]);
+            if (tMs > 0 && cUsd > 0) {
+              const estKrw = cUsd * ctx.fxRate;
+              pts.push({ t: tMs, v: ((estKrw - effBase) / effBase) * 100 });
+            }
+          });
+          mergeJsBackfillPoints(sp.id, pts, nowTs);
+        })
+        .catch(() => {})
+    );
+  });
+
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
+  }
+}
+
+function recordJsHistory(key, val) {
+  try {
+    const now = Date.now();
+    const map = loadJsHistoryBuckets(key, now);
+    const bTs = Math.floor(now / JS_HIST_BUCKET_MS) * JS_HIST_BUCKET_MS;
+    if (!isNaN(Number(val))) {
+      map.set(bTs, Number(Number(val).toFixed(2)));
+    }
+    const series = saveJsHistoryBuckets(key, map);
+    if (series.length === 1) {
+      return [
+        { t: series[0].t - JS_HIST_BUCKET_MS, v: series[0].v },
+        series[0]
+      ];
+    }
+    return series;
+  } catch (e) {
+    const now = Date.now();
+    return [{ t: now - JS_HIST_BUCKET_MS, v: Number(val) }, { t: now, v: Number(val) }];
   }
 }
 
 function generateSvgSparkline(points, isUp) {
   if (!points || points.length < 2) return '';
-  let min = Math.min(...points);
-  let max = Math.max(...points);
+  const vals = points.map(p => (typeof p === 'object' ? p.v : p));
+  const ts = points.map((p, i) => (typeof p === 'object' && p.t ? p.t : i));
+  let min = Math.min(...vals);
+  let max = Math.max(...vals);
   let range = max - min;
-  if (range < 0.2) { min -= 0.1; max += 0.1; range = max - min; }
+  if (range < 0.08) {
+    const padY = (0.08 - range) / 2;
+    min -= padY;
+    max += padY;
+    range = max - min;
+  }
+  const minTs = ts[0];
+  const maxTs = ts[ts.length - 1];
+  const timeSpan = Math.max(maxTs - minTs, 1);
+
   const w = 120, h = 24, pad = 2;
   const drawW = w - pad * 2, drawH = h - pad * 2;
   const pts = points.map((p, i) => {
-    const x = pad + (i / (points.length - 1)) * drawW;
-    const y = h - pad - ((p - min) / range * drawH);
+    const x = pad + ((ts[i] - minTs) / timeSpan) * drawW;
+    const y = h - pad - ((vals[i] - min) / range * drawH);
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
   const color = isUp ? '#ff3b30' : '#0a84ff';
